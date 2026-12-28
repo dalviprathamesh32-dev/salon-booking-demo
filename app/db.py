@@ -68,6 +68,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             reference_code TEXT NOT NULL UNIQUE,
             service_id INTEGER NOT NULL,
+            service_name_snapshot TEXT,
+            price_inr_snapshot INTEGER,
             customer_name TEXT NOT NULL,
             customer_phone TEXT NOT NULL,
             booking_date TEXT NOT NULL,
@@ -91,19 +93,59 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_bookings_date_status
         ON bookings(booking_date, status, start_minute);
 
+        CREATE TABLE IF NOT EXISTS blocked_windows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            block_date TEXT NOT NULL,
+            start_minute INTEGER,
+            end_minute INTEGER,
+            is_full_day INTEGER NOT NULL DEFAULT 0 CHECK (is_full_day IN (0, 1)),
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_blocked_windows_date
+        ON blocked_windows(block_date);
+
+        CREATE TABLE IF NOT EXISTS weekly_off (
+            weekday INTEGER PRIMARY KEY CHECK (weekday BETWEEN 0 AND 6),
+            is_closed INTEGER NOT NULL DEFAULT 0 CHECK (is_closed IN (0, 1)),
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS app_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
         """
     )
-    # Safe additive migration for existing SQLite files created before tracking links
+    # Safe additive migrations for existing SQLite files created before newer features
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(bookings)").fetchall()}
     if "track_token_hash" not in cols:
         conn.execute("ALTER TABLE bookings ADD COLUMN track_token_hash TEXT;")
+    if "service_name_snapshot" not in cols:
+        conn.execute("ALTER TABLE bookings ADD COLUMN service_name_snapshot TEXT;")
+    if "price_inr_snapshot" not in cols:
+        conn.execute("ALTER TABLE bookings ADD COLUMN price_inr_snapshot INTEGER;")
+
+    # Backfill snapshot columns for any legacy rows so historical bookings remain immutable
+    conn.execute(
+        """
+        UPDATE bookings
+        SET
+            service_name_snapshot = COALESCE(
+                service_name_snapshot,
+                (SELECT name FROM services WHERE services.id = bookings.service_id)
+            ),
+            price_inr_snapshot = COALESCE(
+                price_inr_snapshot,
+                (SELECT price_inr FROM services WHERE services.id = bookings.service_id)
+            )
+        WHERE service_name_snapshot IS NULL OR price_inr_snapshot IS NULL;
+        """
+    )
 
 
-def _seed_services(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+def _seed_services(conn: sqlite3.Connection) -> dict[str, tuple[int, int, int]]:
     for name, category, duration_min, price_inr, description in SEED_SERVICES:
         conn.execute(
             """
@@ -112,11 +154,31 @@ def _seed_services(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
             """,
             (name, category, duration_min, price_inr, description),
         )
-    rows = conn.execute("SELECT id, name, duration_min FROM services").fetchall()
-    return {row["name"]: (int(row["id"]), int(row["duration_min"])) for row in rows}
+    rows = conn.execute("SELECT id, name, duration_min, price_inr FROM services").fetchall()
+    return {
+        row["name"]: (int(row["id"]), int(row["duration_min"]), int(row["price_inr"]))
+        for row in rows
+    }
 
 
-def _seed_demo_bookings(conn: sqlite3.Connection, settings: Settings, service_map: dict[str, tuple[int, int]]) -> None:
+def _seed_weekly_off(conn: sqlite3.Connection) -> None:
+    """Ensure all 7 weekdays (0=Mon..6=Sun) exist, defaulting to Open."""
+    now_iso = utc_iso()
+    for weekday in range(7):
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO weekly_off (weekday, is_closed, updated_at)
+            VALUES (?, 0, ?)
+            """,
+            (weekday, now_iso),
+        )
+
+
+def _seed_demo_bookings(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    service_map: dict[str, tuple[int, int, int]],
+) -> None:
     today = get_local_today(settings.app_timezone)
     tomorrow = today + timedelta(days=1)
     now_iso = utc_iso()
@@ -134,7 +196,7 @@ def _seed_demo_bookings(conn: sqlite3.Connection, settings: Settings, service_ma
     for ref, svc_name, cust_name, phone, b_date, slot_time, status, notes in samples:
         if svc_name not in service_map:
             continue
-        svc_id, duration_min = service_map[svc_name]
+        svc_id, duration_min, price_inr = service_map[svc_name]
         start_min = hhmm_to_minutes(slot_time)
         end_min = start_min + duration_min
         if start_min < settings.open_minute or end_min > settings.close_minute:
@@ -142,15 +204,18 @@ def _seed_demo_bookings(conn: sqlite3.Connection, settings: Settings, service_ma
         conn.execute(
             """
             INSERT INTO bookings (
-                reference_code, service_id, customer_name, customer_phone,
-                booking_date, slot_time, start_minute, end_minute, duration_min,
-                notes, status, track_token_hash, created_at, updated_at
+                reference_code, service_id, service_name_snapshot, price_inr_snapshot,
+                customer_name, customer_phone, booking_date, slot_time,
+                start_minute, end_minute, duration_min, notes, status,
+                track_token_hash, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ref,
                 svc_id,
+                svc_name,
+                price_inr,
                 cust_name,
                 phone,
                 b_date.isoformat(),
@@ -168,9 +233,13 @@ def _seed_demo_bookings(conn: sqlite3.Connection, settings: Settings, service_ma
 
 
 def reset_demo_bookings_in_tx(conn: sqlite3.Connection, settings: Settings) -> str:
-    """Clear bookings and re-seed realistic fake data inside an existing transaction."""
-    service_map = _seed_services(conn)
+    """Reset bookings, blocks, weekly off, and services to clean defaults inside a transaction."""
     conn.execute("DELETE FROM bookings;")
+    conn.execute("DELETE FROM blocked_windows;")
+    conn.execute("DELETE FROM weekly_off;")
+    conn.execute("DELETE FROM services;")
+    service_map = _seed_services(conn)
+    _seed_weekly_off(conn)
     if settings.demo_mode:
         _seed_demo_bookings(conn, settings, service_map)
     now_iso = utc_iso()
@@ -191,6 +260,7 @@ def init_database(settings: Settings) -> None:
         init_schema(conn)
         with immediate_transaction(conn):
             _seed_services(conn)
+            _seed_weekly_off(conn)
             meta = conn.execute("SELECT value FROM app_meta WHERE key = 'last_reset_at'").fetchone()
             if meta is None:
                 reset_demo_bookings_in_tx(conn, settings)

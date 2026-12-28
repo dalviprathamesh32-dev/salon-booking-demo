@@ -603,3 +603,434 @@ def test_existing_db_migration_adds_track_token_hash(tmp_path):
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(bookings)").fetchall()}
     conn.close()
     assert "track_token_hash" in cols
+    assert "service_name_snapshot" in cols
+    assert "price_inr_snapshot" in cols
+
+
+def test_max_two_active_bookings_per_phone_and_normalization(make_settings, test_password):
+    settings = make_settings(booking_rate_limit="50/minute", max_active_bookings_per_phone=2)
+    limiter._storage.reset()
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        b_date = _pick_empty_date(settings).isoformat()
+        beard_id = _service_id_by_name(tc, "Beard")
+
+        r1 = tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Limit User",
+                "customer_phone": "9812345678",
+                "booking_date": b_date,
+                "slot_time": "10:00",
+            },
+        )
+        assert r1.status_code == 201
+
+        # Formatted +91 variant counts as the same phone
+        r2 = tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Limit User",
+                "customer_phone": "+91 98123-45678",
+                "booking_date": b_date,
+                "slot_time": "11:00",
+            },
+        )
+        assert r2.status_code == 201
+
+        # 3rd active booking blocked with 409
+        r3 = tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Limit User",
+                "customer_phone": "9812345678",
+                "booking_date": b_date,
+                "slot_time": "12:00",
+            },
+        )
+        assert r3.status_code == 409
+        assert "2 active bookings" in r3.json()["detail"]
+
+        # Completing 1st booking frees quota so 3rd succeeds
+        assert _login_admin(tc, test_password).status_code == 200
+        rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
+        first_id = next(r["id"] for r in rows if r["reference_code"] == r1.json()["reference_code"])
+        assert tc.patch(f"/api/admin/bookings/{first_id}/status", json={"status": "completed"}).status_code == 200
+
+        r3_retry = tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Limit User",
+                "customer_phone": "9812345678",
+                "booking_date": b_date,
+                "slot_time": "12:00",
+            },
+        )
+        assert r3_retry.status_code == 201
+
+        # Admin re-opening completed booking to confirmed must be blocked (already 2 active!)
+        reopen = tc.patch(f"/api/admin/bookings/{first_id}/status", json={"status": "confirmed"})
+        assert reopen.status_code == 409
+
+
+def test_concurrent_phone_limit_enforced_atomically(make_settings):
+    from app.services.booking_service import PhoneBookingLimitError
+
+    settings = make_settings(booking_rate_limit="100/minute", max_active_bookings_per_phone=2)
+    limiter._storage.reset()
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        b_date = _pick_empty_date(settings)
+        beard_id = _service_id_by_name(tc, "Beard")
+
+        def attempt(slot_time: str) -> str:
+            conn = connect_db(settings)
+            try:
+                payload = BookingCreate(
+                    service_id=beard_id,
+                    customer_name="Race Phone",
+                    customer_phone="9876500001",
+                    booking_date=b_date,
+                    slot_time=slot_time,
+                )
+                create_booking(conn, settings, payload)
+                return "created"
+            except PhoneBookingLimitError:
+                return "limit"
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(attempt, ("10:00", "11:00", "12:00")))
+
+        assert sorted(results) == ["created", "created", "limit"]
+
+
+def test_admin_slot_block_full_day_block_and_weekly_off(make_settings, test_password):
+    settings = make_settings(booking_rate_limit="50/minute")
+    limiter._storage.reset()
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        b_date = _pick_empty_date(settings)
+        b_date_str = b_date.isoformat()
+        beard_id = _service_id_by_name(tc, "Beard")
+
+        # Existing booking at 13:00 to verify overlap warning
+        assert tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Booked Early",
+                "customer_phone": "9833344455",
+                "booking_date": b_date_str,
+                "slot_time": "13:00",
+            },
+        ).status_code == 201
+
+        assert _login_admin(tc, test_password).status_code == 200
+
+        # Partial block overlapping 13:00 reports overlapping_bookings=1
+        blk = tc.post(
+            "/api/admin/blocks",
+            json={
+                "block_date": b_date_str,
+                "is_full_day": False,
+                "start_time": "12:30",
+                "end_time": "14:00",
+                "reason": "Lunch break",
+            },
+        )
+        assert blk.status_code == 201
+        assert blk.json()["overlapping_bookings"] == 1
+        blk_id = blk.json()["id"]
+
+        # Blocked slot unavailable in GET /api/slots and rejected on POST /api/bookings
+        slots_res = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
+        s_map = {s["time"]: s for s in slots_res["slots"]}
+        assert s_map["12:30"]["available"] is False
+        assert s_map["12:30"]["reason"] == "blocked"
+        assert tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Blocked Try",
+                "customer_phone": "9833344466",
+                "booking_date": b_date_str,
+                "slot_time": "12:30",
+            },
+        ).status_code == 409
+
+        # Remove partial block -> 12:30 opens again
+        assert tc.delete(f"/api/admin/blocks/{blk_id}").status_code == 200
+        s_after = {
+            s["time"]: s
+            for s in tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()["slots"]
+        }
+        assert s_after["12:30"]["available"] is True
+
+        # Full-day block closes entire day
+        full_blk = tc.post(
+            "/api/admin/blocks",
+            json={"block_date": b_date_str, "is_full_day": True, "reason": "Festival holiday"},
+        )
+        assert full_blk.status_code == 201
+        full_slots = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
+        assert "Festival holiday" in full_slots["closed_reason"]
+        assert all(not s["available"] and s["reason"] == "blocked" for s in full_slots["slots"])
+        assert tc.delete(f"/api/admin/blocks/{full_blk.json()['id']}").status_code == 200
+
+        # Weekly off on b_date's weekday closes all slots on that weekday
+        off_day = b_date.weekday()
+        assert tc.put("/api/admin/weekly-off", json={"closed_weekdays": [off_day]}).status_code == 200
+        off_slots = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
+        assert "Weekly Off" in off_slots["closed_reason"]
+        assert all(not s["available"] and s["reason"] == "weekly_off" for s in off_slots["slots"])
+        assert tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Weekly Off Try",
+                "customer_phone": "9833344477",
+                "booking_date": b_date_str,
+                "slot_time": "10:00",
+            },
+        ).status_code == 409
+
+
+def test_admin_service_crud_and_snapshot_immutability(client, test_password):
+    tc, settings = client
+    b_date = _pick_empty_date(settings).isoformat()
+    haircut_id = _service_id_by_name(tc, "Haircut")
+
+    # Book Haircut at original price (₹650)
+    created = tc.post(
+        "/api/bookings",
+        json={
+            "service_id": haircut_id,
+            "customer_name": "Snapshot Guest",
+            "customer_phone": "9844455566",
+            "booking_date": b_date,
+            "slot_time": "10:00",
+        },
+    )
+    assert created.status_code == 201
+    orig_price = created.json()["price_inr"]
+    orig_name = created.json()["service_name"]
+    ref_code = created.json()["reference_code"]
+    token = created.json()["track_token"]
+
+    # Login admin & edit service price/name/duration
+    assert _login_admin(tc, test_password).status_code == 200
+    edited = tc.patch(
+        f"/api/admin/services/{haircut_id}",
+        json={"name": "Luxury Cut v2", "price_inr": 1999, "duration_min": 60},
+    )
+    assert edited.status_code == 200
+    assert edited.json()["price_inr"] == 1999
+
+    # Historical booking keeps ORIGINAL name & price in both admin & track views!
+    adm_rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
+    hist = next(r for r in adm_rows if r["reference_code"] == ref_code)
+    assert hist["service_name"] == orig_name
+    assert hist["price_inr"] == orig_price
+    assert hist["duration_min"] == 45
+
+    tr = tc.get("/api/bookings/track", params={"ref": ref_code, "token": token}).json()
+    assert tr["service_name"] == orig_name
+    assert tr["price_inr"] == orig_price
+
+    # Add new custom service & verify duplicate name blocked
+    added = tc.post(
+        "/api/admin/services",
+        json={
+            "name": "Scalp Detox Therapy",
+            "category": "Hair",
+            "duration_min": 45,
+            "price_inr": 1100,
+            "description": "Deep clean scalp treatment.",
+        },
+    )
+    assert added.status_code == 201
+    new_id = added.json()["id"]
+    dup = tc.post(
+        "/api/admin/services",
+        json={
+            "name": "Scalp Detox Therapy",
+            "category": "Hair",
+            "duration_min": 30,
+            "price_inr": 500,
+        },
+    )
+    assert dup.status_code == 409
+
+    # Disable service -> hidden from public /api/services and cannot be booked
+    assert tc.patch(f"/api/admin/services/{new_id}", json={"is_active": False}).status_code == 200
+    public_ids = [s["id"] for s in tc.get("/api/services").json()]
+    assert new_id not in public_ids
+    assert tc.post(
+        "/api/bookings",
+        json={
+            "service_id": new_id,
+            "customer_name": "Disabled Try",
+            "customer_phone": "9844455577",
+            "booking_date": b_date,
+            "slot_time": "15:00",
+        },
+    ).status_code == 404
+
+
+def test_demo_reset_restores_services_blocks_and_weekly_off(client, test_password):
+    tc, settings = client
+    b_date = _pick_empty_date(settings).isoformat()
+    assert _login_admin(tc, test_password).status_code == 200
+
+    # Mutate services, add a block, set weekly off
+    tc.post(
+        "/api/admin/services",
+        json={"name": "Temporary Service", "category": "Spa", "duration_min": 30, "price_inr": 777},
+    )
+    tc.post(
+        "/api/admin/blocks",
+        json={"block_date": b_date, "is_full_day": True, "reason": "Temp Holiday"},
+    )
+    tc.put("/api/admin/weekly-off", json={"closed_weekdays": [0, 6]})
+
+    # Reset demo
+    assert tc.post("/api/admin/reset-demo").status_code == 200
+
+    # Everything back to clean defaults
+    services = tc.get("/api/admin/services").json()
+    assert len(services) == 6
+    assert all(s["name"] != "Temporary Service" and s["is_active"] for s in services)
+
+    avail = tc.get("/api/admin/availability").json()
+    assert avail["blocks"] == []
+    assert all(not d["is_closed"] for d in avail["weekly_off"])
+
+    refs = [b["reference_code"] for b in tc.get("/api/admin/bookings").json()["bookings"]]
+    assert "KRA-DEMO01" in refs
+
+
+def test_admin_contact_urls_strictly_use_placeholder_in_demo_mode(client, test_password):
+    tc, settings = client
+    b_date = _pick_empty_date(settings).isoformat()
+    beard_id = _service_id_by_name(tc, "Beard")
+    real_phone = "9876543299"
+
+    created = tc.post(
+        "/api/bookings",
+        json={
+            "service_id": beard_id,
+            "customer_name": "Privacy Check",
+            "customer_phone": real_phone,
+            "booking_date": b_date,
+            "slot_time": "14:00",
+        },
+    )
+    assert created.status_code == 201
+    ref_code = created.json()["reference_code"]
+
+    assert _login_admin(tc, test_password).status_code == 200
+    rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
+    row = next(r for r in rows if r["reference_code"] == ref_code)
+
+    # In DEMO_MODE, NEVER leak real customer phone in call/whatsapp/cancel URLs
+    assert real_phone not in row["call_url"]
+    assert real_phone not in row["whatsapp_url"]
+    assert real_phone not in row["cancel_whatsapp_url"]
+    assert row["call_url"] == f"tel:+{settings.demo_whatsapp_number}"
+    assert row["whatsapp_url"].startswith(f"https://wa.me/{settings.demo_whatsapp_number}?text=")
+    assert row["cancel_whatsapp_url"].startswith(f"https://wa.me/{settings.demo_whatsapp_number}?text=")
+
+    cancel_res = tc.patch(f"/api/admin/bookings/{row['id']}/status", json={"status": "cancelled"}).json()
+    assert real_phone not in cancel_res["cancel_whatsapp_url"]
+    cancel_msg = parse_qs(urlparse(cancel_res["cancel_whatsapp_url"]).query)["text"][0]
+    assert "cancelled" in cancel_msg.lower()
+    assert ref_code in cancel_msg
+
+
+def test_admin_contact_urls_use_real_phone_in_production_mode(make_settings, test_password):
+    settings = make_settings(demo_mode=False)
+    limiter._storage.reset()
+    app = create_app(settings)
+    with TestClient(app) as tc:
+        b_date = _pick_empty_date(settings).isoformat()
+        beard_id = _service_id_by_name(tc, "Beard")
+        real_phone = "9876543288"
+        tc.post(
+            "/api/bookings",
+            json={
+                "service_id": beard_id,
+                "customer_name": "Prod Client",
+                "customer_phone": real_phone,
+                "booking_date": b_date,
+                "slot_time": "14:00",
+            },
+        )
+        assert _login_admin(tc, test_password).status_code == 200
+        row = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"][0]
+        assert row["call_url"] == f"tel:+{real_phone}"
+        assert row["whatsapp_url"].startswith(f"https://wa.me/{real_phone}?text=")
+        assert row["cancel_whatsapp_url"].startswith(f"https://wa.me/{real_phone}?text=")
+
+
+def test_legacy_db_migration_backfills_price_and_name_snapshots(tmp_path):
+    import sqlite3
+    from app.db import init_schema
+
+    legacy_db = tmp_path / "legacy_snap.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE services (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL,
+            duration_min INTEGER NOT NULL,
+            price_inr INTEGER NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            is_active INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO services (id, name, category, duration_min, price_inr)
+        VALUES (1, 'Legacy Cut', 'Hair', 30, 450);
+
+        CREATE TABLE bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reference_code TEXT NOT NULL UNIQUE,
+            service_id INTEGER NOT NULL,
+            customer_name TEXT NOT NULL,
+            customer_phone TEXT NOT NULL,
+            booking_date TEXT NOT NULL,
+            slot_time TEXT NOT NULL,
+            start_minute INTEGER NOT NULL,
+            end_minute INTEGER NOT NULL,
+            duration_min INTEGER NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO bookings (
+            reference_code, service_id, customer_name, customer_phone,
+            booking_date, slot_time, start_minute, end_minute, duration_min,
+            notes, status, created_at, updated_at
+        )
+        VALUES (
+            'KRA-OLD001', 1, 'Old Guest', '9000001234',
+            '2026-12-30', '10:00', 600, 630, 30,
+            '', 'confirmed', '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00'
+        );
+        """
+    )
+    init_schema(conn)
+    row = conn.execute(
+        "SELECT service_name_snapshot, price_inr_snapshot FROM bookings WHERE reference_code = 'KRA-OLD001'"
+    ).fetchone()
+    conn.close()
+    assert row["service_name_snapshot"] == "Legacy Cut"
+    assert row["price_inr_snapshot"] == 450

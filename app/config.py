@@ -62,6 +62,7 @@ class Settings:
     close_hour: int
     slot_interval_minutes: int
     max_advance_days: int
+    max_active_bookings_per_phone: int
     salon_tagline: str
     salon_address: str
     salon_phone_display: str
@@ -130,6 +131,7 @@ def load_settings() -> Settings:
         close_hour=_parse_int(os.getenv("CLOSE_HOUR"), 20, min_val=1, max_val=24),
         slot_interval_minutes=_parse_int(os.getenv("SLOT_INTERVAL_MINUTES"), 30, min_val=15, max_val=120),
         max_advance_days=_parse_int(os.getenv("MAX_ADVANCE_DAYS"), 30, min_val=1, max_val=90),
+        max_active_bookings_per_phone=_parse_int(os.getenv("MAX_ACTIVE_BOOKINGS_PER_PHONE"), 2, min_val=1, max_val=20),
         salon_tagline=os.getenv(
             "SALON_TAGLINE",
             "Precision haircuts, skin care & grooming — one chair, unhurried attention.",

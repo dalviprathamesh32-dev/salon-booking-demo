@@ -302,8 +302,15 @@
     return "Evening";
   }
 
-  function renderGroupedSlots(slots) {
+  function renderGroupedSlots(slots, closedReason = null) {
     el.slotsContainer.replaceChildren();
+    if (closedReason) {
+      const notice = document.createElement("div");
+      notice.className = "closed-day-banner";
+      notice.textContent = closedReason;
+      el.slotsContainer.appendChild(notice);
+      return;
+    }
     const groups = { Morning: [], Afternoon: [], Evening: [] };
     slots.forEach((slot) => {
       groups[slotPeriod(slot.time)].push(slot);
@@ -341,6 +348,8 @@
           btn.disabled = true;
           if (slot.reason === "past") btn.title = "Already passed (IST)";
           else if (slot.reason === "too_late") btn.title = "Service would end after closing time";
+          else if (slot.reason === "weekly_off") btn.title = "Salon weekly off";
+          else if (slot.reason === "blocked") btn.title = "Blocked by salon";
           else btn.title = "Overlaps an existing booking";
         } else {
           if (state.selectedSlot && state.selectedSlot.time === slot.time) {
@@ -407,7 +416,7 @@
         el.slotsContainer.textContent = data.detail || "Unable to load slots.";
         return;
       }
-      renderGroupedSlots(data.slots);
+      renderGroupedSlots(data.slots, data.closed_reason || null);
       updateSummaryUI();
     } catch {
       el.slotsContainer.textContent = "Network error while checking slots. Please refresh.";

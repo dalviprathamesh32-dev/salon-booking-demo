@@ -6,13 +6,13 @@
   <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#faf7f2">
   <title>Admin Dashboard — {{ app_name }}</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4">
+  <link rel="stylesheet" href="/static/styles.css?v=6">
 </head>
 <body data-demo-mode="{{ 'true' if demo_mode else 'false' }}" data-timezone="{{ timezone }}">
   {% if demo_mode %}
   <div class="demo-banner" role="status">
     <span class="demo-dot" aria-hidden="true"></span>
-    <span><strong>DEMO ADMIN:</strong> Sample data only. Phone numbers are masked for privacy and data auto-resets every {{ reset_minutes }} min.</span>
+    <span><strong>DEMO ADMIN:</strong> Sample data only. Phones are masked, Call/WhatsApp buttons use a placeholder number, and demo data auto-resets every {{ reset_minutes }} min.</span>
   </div>
   {% endif %}
 
@@ -40,7 +40,7 @@
       </div>
       <p class="eyebrow">Protected Access</p>
       <h1 class="login-title">Owner Login</h1>
-      <p class="step-subtitle">Sign in to manage bookings, free cancelled slots, and track today&rsquo;s schedule.</p>
+      <p class="step-subtitle">Sign in to manage bookings, block slots/weekly off, and edit services.</p>
 
       {% if show_demo_hint %}
       <div class="hint-box">
@@ -74,11 +74,13 @@
     <section id="dashboard-view" class="hidden">
       <div class="dashboard-head">
         <div>
-          <p class="eyebrow">Live Appointments &bull; {{ timezone }}</p>
-          <h1 class="dash-title">Bookings Dashboard</h1>
+          <p class="eyebrow">Live Salon Control &bull; {{ timezone }}</p>
+          <h1 class="dash-title">Owner Dashboard</h1>
+          <p class="muted-small" id="sync-meta">Auto-refresh: every 30s</p>
           <p class="muted-small" id="reset-meta"></p>
         </div>
         <div class="dash-actions">
+          <button type="button" id="sound-toggle-btn" class="btn btn-secondary btn-sm" aria-pressed="false">Sound: Off</button>
           <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">Refresh</button>
           {% if demo_mode %}
           <button type="button" id="reset-demo-btn" class="btn btn-danger-outline btn-sm">Reset Demo Data</button>
@@ -86,51 +88,179 @@
         </div>
       </div>
 
-      <div class="kpi-grid" aria-label="Booking summary counts">
-        <div class="kpi-card">
-          <span class="kpi-label">Today Active</span>
-          <strong class="kpi-value" id="kpi-today">0</strong>
-        </div>
-        <div class="kpi-card kpi-card-warn">
-          <span class="kpi-label">Pending</span>
-          <strong class="kpi-value kpi-pending" id="kpi-pending">0</strong>
-        </div>
-        <div class="kpi-card kpi-card-ok">
-          <span class="kpi-label">Confirmed</span>
-          <strong class="kpi-value kpi-confirmed" id="kpi-confirmed">0</strong>
-        </div>
-        <div class="kpi-card kpi-card-err">
-          <span class="kpi-label">Cancelled</span>
-          <strong class="kpi-value kpi-cancelled" id="kpi-cancelled">0</strong>
-        </div>
-      </div>
-
-      <div class="card filter-bar">
-        <div class="chip-row" id="status-filters" aria-label="Filter bookings by status">
-          <button type="button" class="chip active" data-status="">All</button>
-          <button type="button" class="chip" data-status="pending">Pending</button>
-          <button type="button" class="chip" data-status="confirmed">Confirmed</button>
-          <button type="button" class="chip" data-status="completed">Completed</button>
-          <button type="button" class="chip" data-status="cancelled">Cancelled</button>
-        </div>
-        <div class="filter-right">
-          <div class="search-wrap">
-            <label for="search-input" class="sr-only">Search bookings</label>
-            <input type="search" id="search-input" class="input input-sm search-input" placeholder="Search name or ref…">
-          </div>
-          <div class="date-filter">
-            <label for="filter-date" class="field-label sr-only">Filter by date</label>
-            <input type="date" id="filter-date" class="input input-sm">
-            <button type="button" id="clear-date-btn" class="btn btn-secondary btn-sm">All Dates</button>
-          </div>
-        </div>
-      </div>
+      <!-- Admin Tab Navigation -->
+      <nav class="admin-tabs" aria-label="Admin sections">
+        <button type="button" class="admin-tab active" data-tab="bookings">Bookings</button>
+        <button type="button" class="admin-tab" data-tab="availability">Blocks &amp; Off Days</button>
+        <button type="button" class="admin-tab" data-tab="services">Services</button>
+      </nav>
 
       <div id="admin-feedback" class="alert hidden" role="status" aria-live="polite"></div>
 
-      <div id="bookings-container" class="bookings-list" aria-live="polite">
-        <div class="skeleton-card"></div>
-        <div class="skeleton-card"></div>
+      <!-- Post-Cancel WhatsApp Action Banner -->
+      <div id="cancel-wa-banner" class="card cancel-wa-banner hidden" role="status" aria-live="polite">
+        <div class="cancel-wa-text">
+          <strong id="cancel-wa-title">Booking cancelled</strong>
+          <span class="muted-small" id="cancel-wa-note">Opens WhatsApp with a pre-filled message. Press Send manually.</span>
+        </div>
+        <div class="cancel-wa-actions">
+          <a id="cancel-wa-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-whatsapp btn-sm">
+            Notify Customer on WhatsApp
+          </a>
+          <button type="button" id="dismiss-cancel-wa-btn" class="btn btn-secondary btn-sm">Dismiss</button>
+        </div>
+      </div>
+
+      <!-- TAB 1: BOOKINGS -->
+      <div id="tab-bookings" class="admin-tab-panel">
+        <div class="kpi-grid" aria-label="Booking summary counts">
+          <div class="kpi-card">
+            <span class="kpi-label">Today Active</span>
+            <strong class="kpi-value" id="kpi-today">0</strong>
+          </div>
+          <div class="kpi-card kpi-card-warn">
+            <span class="kpi-label">Pending</span>
+            <strong class="kpi-value kpi-pending" id="kpi-pending">0</strong>
+          </div>
+          <div class="kpi-card kpi-card-ok">
+            <span class="kpi-label">Confirmed</span>
+            <strong class="kpi-value kpi-confirmed" id="kpi-confirmed">0</strong>
+          </div>
+          <div class="kpi-card kpi-card-err">
+            <span class="kpi-label">Cancelled</span>
+            <strong class="kpi-value kpi-cancelled" id="kpi-cancelled">0</strong>
+          </div>
+        </div>
+
+        <div class="card filter-bar">
+          <div class="chip-row" id="status-filters" aria-label="Filter bookings by status">
+            <button type="button" class="chip active" data-status="">All</button>
+            <button type="button" class="chip" data-status="pending">Pending</button>
+            <button type="button" class="chip" data-status="confirmed">Confirmed</button>
+            <button type="button" class="chip" data-status="completed">Completed</button>
+            <button type="button" class="chip" data-status="cancelled">Cancelled</button>
+          </div>
+          <div class="filter-right">
+            <div class="search-wrap">
+              <label for="search-input" class="sr-only">Search bookings</label>
+              <input type="search" id="search-input" class="input input-sm search-input" placeholder="Search name or ref…">
+            </div>
+            <div class="date-filter">
+              <label for="filter-date" class="field-label sr-only">Filter by date</label>
+              <input type="date" id="filter-date" class="input input-sm">
+              <button type="button" id="clear-date-btn" class="btn btn-secondary btn-sm">All Dates</button>
+            </div>
+          </div>
+        </div>
+
+        {% if demo_mode %}
+        <p class="muted-small demo-link-note">Demo safety: Call &amp; WhatsApp buttons use the configured placeholder number, never real customer phones.</p>
+        {% endif %}
+
+        <div id="bookings-container" class="bookings-list" aria-live="polite">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: AVAILABILITY (WEEKLY OFF + SLOT / DAY BLOCKS) -->
+      <div id="tab-availability" class="admin-tab-panel hidden">
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Weekly Off Days</h2>
+          <p class="step-subtitle">Toggle days when the salon is regularly closed. All 7 days default to Open.</p>
+          <div id="weekly-off-grid" class="weekday-grid"></div>
+          <div class="section-actions">
+            <button type="button" id="save-weekly-off-btn" class="btn btn-primary btn-sm">Save Weekly Off</button>
+          </div>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Block a Slot or Full Day</h2>
+          <p class="step-subtitle">Close a specific date for a holiday, lunch break, or personal work.</p>
+          <form id="block-form" novalidate class="admin-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="block-date" class="field-label">Date *</label>
+                <input type="date" id="block-date" class="input" required>
+              </div>
+              <div class="field checkbox-field">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="block-full-day">
+                  <span>Block full day</span>
+                </label>
+              </div>
+            </div>
+            <div id="block-time-row" class="form-grid">
+              <div class="field">
+                <label for="block-start" class="field-label">From Time *</label>
+                <input type="time" id="block-start" class="input" value="13:00">
+              </div>
+              <div class="field">
+                <label for="block-end" class="field-label">To Time *</label>
+                <input type="time" id="block-end" class="input" value="14:00">
+              </div>
+            </div>
+            <div class="field">
+              <label for="block-reason" class="field-label">Reason <span class="label-optional">(Optional)</span></label>
+              <input type="text" id="block-reason" class="input" maxlength="120" placeholder="e.g. Lunch break, Staff holiday">
+            </div>
+            <button type="submit" id="add-block-btn" class="btn btn-primary btn-sm">Add Block</button>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Upcoming Blocks</h2>
+          <div id="blocks-list" class="admin-list">
+            <p class="muted-text">No upcoming blocks.</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- TAB 3: SERVICES MANAGEMENT -->
+      <div id="tab-services" class="admin-tab-panel hidden">
+        <article class="card admin-section-card">
+          <div class="section-head-inline">
+            <div>
+              <h2 class="admin-section-title" id="service-form-title">Add New Service</h2>
+              <p class="step-subtitle">Editing price, duration, or name only affects new bookings — past bookings keep their original price.</p>
+            </div>
+            <button type="button" id="cancel-edit-svc-btn" class="btn btn-secondary btn-sm hidden">Cancel Edit</button>
+          </div>
+
+          <form id="service-form" novalidate class="admin-form">
+            <input type="hidden" id="svc-edit-id" value="">
+            <div class="form-grid">
+              <div class="field">
+                <label for="svc-name" class="field-label">Service Name *</label>
+                <input type="text" id="svc-name" class="input" maxlength="80" placeholder="e.g. Keratin Treatment" required>
+              </div>
+              <div class="field">
+                <label for="svc-category" class="field-label">Category *</label>
+                <input type="text" id="svc-category" class="input" maxlength="40" placeholder="e.g. Hair, Skin, Grooming" required>
+              </div>
+              <div class="field">
+                <label for="svc-duration" class="field-label">Duration (minutes, multiple of 15) *</label>
+                <input type="number" id="svc-duration" class="input" min="15" max="240" step="15" value="30" required>
+              </div>
+              <div class="field">
+                <label for="svc-price" class="field-label">Price (&#8377;) *</label>
+                <input type="number" id="svc-price" class="input" min="0" max="500000" step="1" value="500" required>
+              </div>
+            </div>
+            <div class="field">
+              <label for="svc-description" class="field-label">Description <span class="label-optional">(Optional)</span></label>
+              <textarea id="svc-description" class="input textarea" rows="2" maxlength="250" placeholder="Short description shown to customers"></textarea>
+            </div>
+            <button type="submit" id="save-svc-btn" class="btn btn-primary btn-sm">Add Service</button>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">All Services</h2>
+          <div id="admin-services-list" class="admin-list">
+            <p class="muted-text">Loading services…</p>
+          </div>
+        </article>
       </div>
     </section>
   </main>
@@ -144,6 +274,6 @@
     </div>
   </footer>
 
-  <script src="/static/admin.js" defer></script>
+  <script src="/static/admin.js?v=6" defer></script>
 </body>
 </html>

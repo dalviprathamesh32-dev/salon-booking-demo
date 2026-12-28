@@ -1,4 +1,4 @@
-"""Core salon booking logic: slot generation, atomic overlap guard, wa.me builder, masking."""
+"""Core salon booking logic: overlap guard, phone limits, blocks, snapshots, demo-safe links."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from urllib.parse import quote
 
 from app.config import Settings
 from app.db import immediate_transaction, reset_demo_bookings_in_tx
-from app.schemas import BookingCreate, BookingStatus
+from app.schemas import (
+    BlockWindowCreate,
+    BookingCreate,
+    BookingStatus,
+    ServiceCreate,
+    ServiceUpdate,
+)
 from app.time_utils import (
     format_12h,
     get_local_now,
@@ -25,6 +31,15 @@ from app.time_utils import (
 )
 
 _REF_ALPHABET = string.ascii_uppercase + string.digits
+WEEKDAY_NAMES = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
 
 
 class BookingDomainError(Exception):
@@ -41,7 +56,19 @@ class BookingNotFoundError(BookingDomainError):
     status_code = 404
 
 
+class BlockNotFoundError(BookingDomainError):
+    status_code = 404
+
+
 class SlotConflictError(BookingDomainError):
+    status_code = 409
+
+
+class ServiceConflictError(BookingDomainError):
+    status_code = 409
+
+
+class PhoneBookingLimitError(BookingDomainError):
     status_code = 409
 
 
@@ -71,6 +98,83 @@ def _phones_match(stored_digits: str, candidate_digits: str) -> bool:
     return False
 
 
+def _count_active_bookings_for_phone(
+    conn: sqlite3.Connection,
+    candidate_phone: str,
+    *,
+    exclude_booking_id: int | None = None,
+) -> int:
+    """Count pending/confirmed bookings matching the normalized phone number."""
+    if exclude_booking_id is not None:
+        rows = conn.execute(
+            """
+            SELECT customer_phone FROM bookings
+            WHERE status IN ('pending', 'confirmed') AND id != ?
+            """,
+            (exclude_booking_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT customer_phone FROM bookings
+            WHERE status IN ('pending', 'confirmed')
+            """
+        ).fetchall()
+    return sum(1 for row in rows if _phones_match(str(row["customer_phone"]), candidate_phone))
+
+
+def mask_phone(phone: str) -> str:
+    """Mask phone number for public demo privacy, keeping only trailing digits."""
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) <= 4:
+        return "*" * max(len(digits) - 2, 0) + digits[-2:]
+    return "*" * (len(digits) - 4) + digits[-4:]
+
+
+def _build_admin_contact_urls(settings: Settings, row: sqlite3.Row) -> dict[str, str]:
+    """Build Call / WhatsApp / Cancel-WhatsApp URLs.
+
+    STRICT DEMO PRIVACY RULE: When DEMO_MODE=true, always use DEMO_WHATSAPP_NUMBER
+    placeholder — never expose the customer's real phone number in link targets.
+    """
+    raw_phone = str(row["customer_phone"])
+    target_digits = settings.demo_whatsapp_number if settings.demo_mode else "".join(
+        ch for ch in raw_phone if ch.isdigit()
+    )
+    prefix = "[DEMO] " if settings.demo_mode else ""
+    ref = str(row["reference_code"])
+    svc_name = str(row["service_name"])
+    b_date = str(row["booking_date"])
+    slot_label = format_12h(int(row["start_minute"]))
+    end_label = format_12h(int(row["end_minute"]))
+    cust_name = str(row["customer_name"])
+
+    update_msg = "\n".join(
+        [
+            f"{prefix}Hi {cust_name},",
+            f"This is {settings.app_name} regarding your booking {ref}.",
+            f"Service: {svc_name}",
+            f"Schedule: {b_date}, {slot_label} - {end_label}",
+            f"Status: {str(row['status']).upper()}",
+        ]
+    )
+    cancel_msg = "\n".join(
+        [
+            f"{prefix}Hi {cust_name},",
+            f"Sorry, your booking {ref} at {settings.app_name} has been cancelled.",
+            f"Service: {svc_name}",
+            f"Original slot: {b_date}, {slot_label} - {end_label}",
+            "Please reply or book another slot anytime — sorry for the inconvenience!",
+        ]
+    )
+
+    return {
+        "call_url": f"tel:+{target_digits}",
+        "whatsapp_url": f"https://wa.me/{target_digits}?text={quote(update_msg, safe='')}",
+        "cancel_whatsapp_url": f"https://wa.me/{target_digits}?text={quote(cancel_msg, safe='')}",
+    }
+
+
 def _format_track_out(row: sqlite3.Row, settings: Settings) -> dict:
     status_val = str(row["status"])
     return {
@@ -93,16 +197,54 @@ def _format_track_out(row: sqlite3.Row, settings: Settings) -> dict:
     }
 
 
+def _format_admin_booking(row: sqlite3.Row, settings: Settings) -> dict:
+    phone = mask_phone(str(row["customer_phone"])) if settings.demo_mode else str(row["customer_phone"])
+    links = _build_admin_contact_urls(settings, row)
+    return {
+        "id": int(row["id"]),
+        "reference_code": str(row["reference_code"]),
+        "service_id": int(row["service_id"]),
+        "service_name": str(row["service_name"]),
+        "price_inr": int(row["price_inr"]),
+        "duration_min": int(row["duration_min"]),
+        "customer_name": str(row["customer_name"]),
+        "customer_phone": phone,
+        "booking_date": str(row["booking_date"]),
+        "slot_time": str(row["slot_time"]),
+        "slot_label": format_12h(int(row["start_minute"])),
+        "end_label": format_12h(int(row["end_minute"])),
+        "notes": str(row["notes"]),
+        "status": str(row["status"]),
+        "call_url": links["call_url"],
+        "whatsapp_url": links["whatsapp_url"],
+        "cancel_whatsapp_url": links["cancel_whatsapp_url"],
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _format_block_row(row: sqlite3.Row, overlapping_bookings: int = 0) -> dict:
+    is_full = bool(row["is_full_day"])
+    start_min = int(row["start_minute"]) if row["start_minute"] is not None else None
+    end_min = int(row["end_minute"]) if row["end_minute"] is not None else None
+    label = "Full Day Closed" if is_full or start_min is None or end_min is None else (
+        f"{format_12h(start_min)} – {format_12h(end_min)}"
+    )
+    return {
+        "id": int(row["id"]),
+        "block_date": str(row["block_date"]),
+        "is_full_day": is_full,
+        "start_time": minutes_to_hhmm(start_min) if start_min is not None else None,
+        "end_time": minutes_to_hhmm(end_min) if end_min is not None else None,
+        "label": label,
+        "reason": str(row["reason"]),
+        "created_at": str(row["created_at"]),
+        "overlapping_bookings": overlapping_bookings,
+    }
+
+
 def generate_slot_minutes(settings: Settings) -> list[int]:
     return list(range(settings.open_minute, settings.close_minute, settings.slot_interval_minutes))
-
-
-def mask_phone(phone: str) -> str:
-    """Mask phone number for public demo privacy, keeping only trailing digits."""
-    digits = "".join(ch for ch in phone if ch.isdigit())
-    if len(digits) <= 4:
-        return "*" * max(len(digits) - 2, 0) + digits[-2:]
-    return "*" * (len(digits) - 4) + digits[-4:]
 
 
 def validate_booking_date_window(booking_date: date, settings: Settings) -> date:
@@ -127,6 +269,111 @@ def list_active_services(conn: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def list_all_services(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT id, name, category, duration_min, price_inr, description, is_active
+        FROM services
+        ORDER BY is_active DESC, id ASC
+        """
+    ).fetchall()
+    return [
+        {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "category": str(row["category"]),
+            "duration_min": int(row["duration_min"]),
+            "price_inr": int(row["price_inr"]),
+            "description": str(row["description"]),
+            "is_active": bool(row["is_active"]),
+        }
+        for row in rows
+    ]
+
+
+def create_service(conn: sqlite3.Connection, payload: ServiceCreate) -> dict:
+    with immediate_transaction(conn):
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO services (name, category, duration_min, price_inr, description, is_active)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    payload.name,
+                    payload.category,
+                    payload.duration_min,
+                    payload.price_inr,
+                    payload.description,
+                ),
+            )
+            svc_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError as exc:
+            raise ServiceConflictError("A service with this name already exists.") from exc
+        row = conn.execute(
+            "SELECT id, name, category, duration_min, price_inr, description, is_active FROM services WHERE id = ?",
+            (svc_id,),
+        ).fetchone()
+    return {
+        "id": int(row["id"]),
+        "name": str(row["name"]),
+        "category": str(row["category"]),
+        "duration_min": int(row["duration_min"]),
+        "price_inr": int(row["price_inr"]),
+        "description": str(row["description"]),
+        "is_active": bool(row["is_active"]),
+    }
+
+
+def update_service(conn: sqlite3.Connection, service_id: int, payload: ServiceUpdate) -> dict:
+    with immediate_transaction(conn):
+        existing = conn.execute("SELECT * FROM services WHERE id = ?", (service_id,)).fetchone()
+        if existing is None:
+            raise ServiceNotFoundError("Service not found.")
+
+        updates: list[str] = []
+        params: list[object] = []
+        if payload.name is not None:
+            updates.append("name = ?")
+            params.append(payload.name)
+        if payload.category is not None:
+            updates.append("category = ?")
+            params.append(payload.category)
+        if payload.duration_min is not None:
+            updates.append("duration_min = ?")
+            params.append(payload.duration_min)
+        if payload.price_inr is not None:
+            updates.append("price_inr = ?")
+            params.append(payload.price_inr)
+        if payload.description is not None:
+            updates.append("description = ?")
+            params.append(payload.description)
+        if payload.is_active is not None:
+            updates.append("is_active = ?")
+            params.append(1 if payload.is_active else 0)
+
+        if updates:
+            params.append(service_id)
+            try:
+                conn.execute(f"UPDATE services SET {', '.join(updates)} WHERE id = ?", params)
+            except sqlite3.IntegrityError as exc:
+                raise ServiceConflictError("Another service already uses that name.") from exc
+
+        row = conn.execute(
+            "SELECT id, name, category, duration_min, price_inr, description, is_active FROM services WHERE id = ?",
+            (service_id,),
+        ).fetchone()
+    return {
+        "id": int(row["id"]),
+        "name": str(row["name"]),
+        "category": str(row["category"]),
+        "duration_min": int(row["duration_min"]),
+        "price_inr": int(row["price_inr"]),
+        "description": str(row["description"]),
+        "is_active": bool(row["is_active"]),
+    }
+
+
 def _get_service_row(conn: sqlite3.Connection, service_id: int) -> sqlite3.Row:
     row = conn.execute(
         """
@@ -137,8 +384,48 @@ def _get_service_row(conn: sqlite3.Connection, service_id: int) -> sqlite3.Row:
         (service_id,),
     ).fetchone()
     if row is None:
-        raise ServiceNotFoundError("Selected service was not found.")
+        raise ServiceNotFoundError("Selected service was not found or is currently unavailable.")
     return row
+
+
+def _get_date_availability_rules(
+    conn: sqlite3.Connection,
+    booking_date: date,
+) -> tuple[bool, bool, str | None, list[tuple[int, int, str]]]:
+    """Return (is_weekly_off, is_full_day_blocked, closed_reason, partial_blocks)."""
+    weekday = booking_date.weekday()
+    off_row = conn.execute("SELECT is_closed FROM weekly_off WHERE weekday = ?", (weekday,)).fetchone()
+    is_weekly_off = bool(off_row and int(off_row["is_closed"]) == 1)
+
+    rows = conn.execute(
+        """
+        SELECT start_minute, end_minute, is_full_day, reason
+        FROM blocked_windows
+        WHERE block_date = ?
+        ORDER BY is_full_day DESC, start_minute ASC
+        """,
+        (booking_date.isoformat(),),
+    ).fetchall()
+
+    is_full_day = False
+    full_reason = ""
+    partials: list[tuple[int, int, str]] = []
+    for row in rows:
+        reason = str(row["reason"]).strip()
+        if int(row["is_full_day"]) == 1:
+            is_full_day = True
+            if reason and not full_reason:
+                full_reason = reason
+        elif row["start_minute"] is not None and row["end_minute"] is not None:
+            partials.append((int(row["start_minute"]), int(row["end_minute"]), reason))
+
+    closed_reason = None
+    if is_weekly_off:
+        closed_reason = f"Salon is closed on {WEEKDAY_NAMES[weekday]}s (Weekly Off)."
+    elif is_full_day:
+        closed_reason = f"Closed on this date: {full_reason}" if full_reason else "Salon is closed on this date."
+
+    return is_weekly_off, is_full_day, closed_reason, partials
 
 
 def _find_overlap(
@@ -189,6 +476,10 @@ def get_slots_for_date(
         svc = _get_service_row(conn, service_id)
         duration_min = int(svc["duration_min"])
 
+    is_weekly_off, is_full_day, closed_reason, partial_blocks = _get_date_availability_rules(
+        conn, booking_date
+    )
+
     date_str = booking_date.isoformat()
     active_rows = conn.execute(
         """
@@ -205,12 +496,21 @@ def get_slots_for_date(
     slots: list[dict] = []
     for start_min in generate_slot_minutes(settings):
         end_min = start_min + duration_min
-        if is_slot_in_past(booking_date, start_min, settings.app_timezone, now_local=now_local):
+        if is_weekly_off:
+            available = False
+            reason = "weekly_off"
+        elif is_full_day:
+            available = False
+            reason = "blocked"
+        elif is_slot_in_past(booking_date, start_min, settings.app_timezone, now_local=now_local):
             available = False
             reason = "past"
         elif end_min > settings.close_minute:
             available = False
             reason = "too_late"
+        elif any(blk_start < end_min and blk_end > start_min for blk_start, blk_end, _ in partial_blocks):
+            available = False
+            reason = "blocked"
         elif any(occ_start < end_min and occ_end > start_min for occ_start, occ_end in occupied):
             available = False
             reason = "booked"
@@ -232,8 +532,107 @@ def get_slots_for_date(
         "timezone": settings.app_timezone,
         "service_id": service_id,
         "duration_min": duration_min,
+        "closed_reason": closed_reason,
         "slots": slots,
     }
+
+
+def get_weekly_off(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT weekday, is_closed FROM weekly_off ORDER BY weekday ASC").fetchall()
+    closed_map = {int(row["weekday"]): bool(row["is_closed"]) for row in rows}
+    return [
+        {"weekday": day, "name": WEEKDAY_NAMES[day], "is_closed": closed_map.get(day, False)}
+        for day in range(7)
+    ]
+
+
+def update_weekly_off(conn: sqlite3.Connection, closed_weekdays: list[int]) -> list[dict]:
+    closed_set = set(closed_weekdays)
+    now_iso = utc_iso()
+    with immediate_transaction(conn):
+        for day in range(7):
+            conn.execute(
+                """
+                INSERT INTO weekly_off (weekday, is_closed, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(weekday) DO UPDATE SET
+                    is_closed = excluded.is_closed,
+                    updated_at = excluded.updated_at
+                """,
+                (day, 1 if day in closed_set else 0, now_iso),
+            )
+    return get_weekly_off(conn)
+
+
+def list_blocks(conn: sqlite3.Connection, settings: Settings) -> list[dict]:
+    today_str = get_local_today(settings.app_timezone).isoformat()
+    rows = conn.execute(
+        """
+        SELECT id, block_date, start_minute, end_minute, is_full_day, reason, created_at
+        FROM blocked_windows
+        WHERE block_date >= ?
+        ORDER BY block_date ASC, is_full_day DESC, start_minute ASC
+        """,
+        (today_str,),
+    ).fetchall()
+    return [_format_block_row(row) for row in rows]
+
+
+def create_block(conn: sqlite3.Connection, settings: Settings, payload: BlockWindowCreate) -> dict:
+    start_min = hhmm_to_minutes(payload.start_time) if (not payload.is_full_day and payload.start_time) else None
+    end_min = hhmm_to_minutes(payload.end_time) if (not payload.is_full_day and payload.end_time) else None
+    date_str = payload.block_date.isoformat()
+    now_iso = utc_iso()
+
+    with immediate_transaction(conn):
+        if payload.is_full_day:
+            overlap_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM bookings
+                WHERE booking_date = ? AND status IN ('pending', 'confirmed')
+                """,
+                (date_str,),
+            ).fetchone()
+        else:
+            overlap_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM bookings
+                WHERE booking_date = ?
+                  AND status IN ('pending', 'confirmed')
+                  AND start_minute < ?
+                  AND end_minute > ?
+                """,
+                (date_str, end_min, start_min),
+            ).fetchone()
+        overlapping_count = int(overlap_row["cnt"] or 0)
+
+        cur = conn.execute(
+            """
+            INSERT INTO blocked_windows (block_date, start_minute, end_minute, is_full_day, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                date_str,
+                start_min,
+                end_min,
+                1 if payload.is_full_day else 0,
+                payload.reason,
+                now_iso,
+            ),
+        )
+        block_id = int(cur.lastrowid)
+        row = conn.execute(
+            "SELECT id, block_date, start_minute, end_minute, is_full_day, reason, created_at FROM blocked_windows WHERE id = ?",
+            (block_id,),
+        ).fetchone()
+    return _format_block_row(row, overlapping_bookings=overlapping_count)
+
+
+def delete_block(conn: sqlite3.Connection, block_id: int) -> None:
+    with immediate_transaction(conn):
+        cur = conn.execute("DELETE FROM blocked_windows WHERE id = ?", (block_id,))
+        if cur.rowcount == 0:
+            raise BlockNotFoundError("Blocked window not found.")
 
 
 def build_whatsapp_url(
@@ -286,12 +685,31 @@ def create_booking(
 
     with immediate_transaction(conn):
         service = _get_service_row(conn, payload.service_id)
+        service_name = str(service["name"])
+        price_inr = int(service["price_inr"])
         duration_min = int(service["duration_min"])
         end_minute = start_minute + duration_min
         if end_minute > settings.close_minute:
             close_label = format_12h(settings.close_minute)
             raise InvalidBookingTimeError(
                 f"This {duration_min}-minute service would end after closing time ({close_label}). Pick an earlier slot."
+            )
+
+        is_weekly_off, is_full_day, closed_reason, partial_blocks = _get_date_availability_rules(
+            conn, payload.booking_date
+        )
+        if is_weekly_off or is_full_day:
+            raise SlotConflictError(closed_reason or "Salon is closed on this date.")
+        for blk_start, blk_end, blk_reason in partial_blocks:
+            if blk_start < end_minute and blk_end > start_minute:
+                suffix = f" ({blk_reason})" if blk_reason else ""
+                raise SlotConflictError(f"This time slot is blocked by the salon{suffix}.")
+
+        active_count = _count_active_bookings_for_phone(conn, payload.customer_phone)
+        if active_count >= settings.max_active_bookings_per_phone:
+            raise PhoneBookingLimitError(
+                f"Maximum {settings.max_active_bookings_per_phone} active bookings allowed per phone number. "
+                "Please cancel or complete an existing booking first."
             )
 
         conflict = _find_overlap(conn, date_str, start_minute, end_minute)
@@ -317,15 +735,18 @@ def create_booking(
             conn.execute(
                 """
                 INSERT INTO bookings (
-                    reference_code, service_id, customer_name, customer_phone,
-                    booking_date, slot_time, start_minute, end_minute, duration_min,
-                    notes, status, track_token_hash, created_at, updated_at
+                    reference_code, service_id, service_name_snapshot, price_inr_snapshot,
+                    customer_name, customer_phone, booking_date, slot_time,
+                    start_minute, end_minute, duration_min, notes, status,
+                    track_token_hash, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
                 (
                     reference_code,
                     int(service["id"]),
+                    service_name,
+                    price_inr,
                     payload.customer_name,
                     payload.customer_phone,
                     date_str,
@@ -352,8 +773,8 @@ def create_booking(
     whatsapp_url = build_whatsapp_url(
         settings,
         reference_code=reference_code,
-        service_name=str(service["name"]),
-        price_inr=int(service["price_inr"]),
+        service_name=service_name,
+        price_inr=price_inr,
         duration_min=duration_min,
         booking_date_str=date_str,
         slot_label=slot_label,
@@ -364,8 +785,8 @@ def create_booking(
 
     return {
         "reference_code": reference_code,
-        "service_name": str(service["name"]),
-        "price_inr": int(service["price_inr"]),
+        "service_name": service_name,
+        "price_inr": price_inr,
         "duration_min": duration_min,
         "booking_date": date_str,
         "slot_time": payload.slot_time,
@@ -385,8 +806,10 @@ def _fetch_trackable_booking(conn: sqlite3.Connection, reference_code: str) -> s
     return conn.execute(
         """
         SELECT
-            b.id, b.reference_code, b.service_id, s.name AS service_name,
-            s.price_inr, b.duration_min, b.customer_name, b.customer_phone,
+            b.id, b.reference_code, b.service_id,
+            COALESCE(b.service_name_snapshot, s.name) AS service_name,
+            COALESCE(b.price_inr_snapshot, s.price_inr) AS price_inr,
+            b.duration_min, b.customer_name, b.customer_phone,
             b.booking_date, b.slot_time, b.start_minute, b.end_minute,
             b.notes, b.status, b.track_token_hash, b.updated_at
         FROM bookings b
@@ -477,8 +900,10 @@ def list_admin_bookings(
     rows = conn.execute(
         f"""
         SELECT
-            b.id, b.reference_code, b.service_id, s.name AS service_name,
-            s.price_inr, b.duration_min, b.customer_name, b.customer_phone,
+            b.id, b.reference_code, b.service_id,
+            COALESCE(b.service_name_snapshot, s.name) AS service_name,
+            COALESCE(b.price_inr_snapshot, s.price_inr) AS price_inr,
+            b.duration_min, b.customer_name, b.customer_phone,
             b.booking_date, b.slot_time, b.start_minute, b.end_minute,
             b.notes, b.status, b.created_at, b.updated_at
         FROM bookings b
@@ -512,30 +937,6 @@ def list_admin_bookings(
         except ValueError:
             next_reset_at = None
 
-    bookings: list[dict] = []
-    for row in rows:
-        phone = mask_phone(str(row["customer_phone"])) if settings.demo_mode else str(row["customer_phone"])
-        bookings.append(
-            {
-                "id": int(row["id"]),
-                "reference_code": str(row["reference_code"]),
-                "service_id": int(row["service_id"]),
-                "service_name": str(row["service_name"]),
-                "price_inr": int(row["price_inr"]),
-                "duration_min": int(row["duration_min"]),
-                "customer_name": str(row["customer_name"]),
-                "customer_phone": phone,
-                "booking_date": str(row["booking_date"]),
-                "slot_time": str(row["slot_time"]),
-                "slot_label": format_12h(int(row["start_minute"])),
-                "end_label": format_12h(int(row["end_minute"])),
-                "notes": str(row["notes"]),
-                "status": str(row["status"]),
-                "created_at": str(row["created_at"]),
-                "updated_at": str(row["updated_at"]),
-            }
-        )
-
     return {
         "demo_mode": settings.demo_mode,
         "timezone": settings.app_timezone,
@@ -549,7 +950,7 @@ def list_admin_bookings(
             "completed": int(counts["completed"] or 0),
             "cancelled": int(counts["cancelled"] or 0),
         },
-        "bookings": bookings,
+        "bookings": [_format_admin_booking(row, settings) for row in rows],
     }
 
 
@@ -562,7 +963,7 @@ def update_booking_status(
     with immediate_transaction(conn):
         existing = conn.execute(
             """
-            SELECT id, booking_date, start_minute, end_minute, status
+            SELECT id, booking_date, start_minute, end_minute, customer_phone, status
             FROM bookings
             WHERE id = ?
             """,
@@ -572,8 +973,19 @@ def update_booking_status(
             raise BookingNotFoundError("Booking not found.")
 
         old_status = str(existing["status"])
-        # Re-activating a cancelled booking must atomically verify no overlapping booking took its range
+        # Re-activating a cancelled booking must respect blocks, weekly off, and overlap
         if old_status == "cancelled" and new_status != "cancelled":
+            b_date = date.fromisoformat(str(existing["booking_date"]))
+            is_weekly_off, is_full_day, closed_reason, partial_blocks = _get_date_availability_rules(
+                conn, b_date
+            )
+            if is_weekly_off or is_full_day:
+                raise SlotConflictError(closed_reason or "Cannot re-open booking on a closed day.")
+            for blk_start, blk_end, blk_reason in partial_blocks:
+                if blk_start < int(existing["end_minute"]) and blk_end > int(existing["start_minute"]):
+                    suffix = f" ({blk_reason})" if blk_reason else ""
+                    raise SlotConflictError(f"Cannot re-open booking because this time slot is blocked{suffix}.")
+
             conflict = _find_overlap(
                 conn,
                 str(existing["booking_date"]),
@@ -584,6 +996,18 @@ def update_booking_status(
             if conflict is not None:
                 raise SlotConflictError(
                     "Cannot re-open this booking because another booking now occupies part of this time range."
+                )
+
+        # Moving from inactive (cancelled/completed) to active (pending/confirmed) must respect max per phone
+        if old_status in {"cancelled", "completed"} and new_status in {"pending", "confirmed"}:
+            active_count = _count_active_bookings_for_phone(
+                conn,
+                str(existing["customer_phone"]),
+                exclude_booking_id=booking_id,
+            )
+            if active_count >= settings.max_active_bookings_per_phone:
+                raise PhoneBookingLimitError(
+                    f"Cannot re-open: this phone number already has {settings.max_active_bookings_per_phone} active bookings."
                 )
 
         now_iso = utc_iso()
@@ -600,8 +1024,10 @@ def update_booking_status(
         row = conn.execute(
             """
             SELECT
-                b.id, b.reference_code, b.service_id, s.name AS service_name,
-                s.price_inr, b.duration_min, b.customer_name, b.customer_phone,
+                b.id, b.reference_code, b.service_id,
+                COALESCE(b.service_name_snapshot, s.name) AS service_name,
+                COALESCE(b.price_inr_snapshot, s.price_inr) AS price_inr,
+                b.duration_min, b.customer_name, b.customer_phone,
                 b.booking_date, b.slot_time, b.start_minute, b.end_minute,
                 b.notes, b.status, b.created_at, b.updated_at
             FROM bookings b
@@ -611,25 +1037,7 @@ def update_booking_status(
             (booking_id,),
         ).fetchone()
 
-    phone = mask_phone(str(row["customer_phone"])) if settings.demo_mode else str(row["customer_phone"])
-    return {
-        "id": int(row["id"]),
-        "reference_code": str(row["reference_code"]),
-        "service_id": int(row["service_id"]),
-        "service_name": str(row["service_name"]),
-        "price_inr": int(row["price_inr"]),
-        "duration_min": int(row["duration_min"]),
-        "customer_name": str(row["customer_name"]),
-        "customer_phone": phone,
-        "booking_date": str(row["booking_date"]),
-        "slot_time": str(row["slot_time"]),
-        "slot_label": format_12h(int(row["start_minute"])),
-        "end_label": format_12h(int(row["end_minute"])),
-        "notes": str(row["notes"]),
-        "status": str(row["status"]),
-        "created_at": str(row["created_at"]),
-        "updated_at": str(row["updated_at"]),
-    }
+    return _format_admin_booking(row, settings)
 
 
 def trigger_demo_reset(conn: sqlite3.Connection, settings: Settings) -> str:

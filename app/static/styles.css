@@ -1982,3 +1982,236 @@ a.btn-whatsapp:hover:not(:disabled),
     transform: none;
   }
 }
+
+/* ---------------- v2 Admin Tabs, Blocks, Services & New Highlight ---------------- */
+.closed-day-banner {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+  border-radius: 12px;
+  padding: 0.9rem 1rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.admin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.65rem;
+}
+
+.admin-tab {
+  min-height: 38px;
+  padding: 0.45rem 0.95rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.18s var(--ease);
+}
+
+.admin-tab.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #f6e1b8;
+}
+
+.btn.is-sound-on {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-ink);
+}
+
+.admin-section-card {
+  margin-bottom: 1rem;
+}
+
+.admin-section-title {
+  margin: 0 0 0.25rem;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 1.32rem;
+}
+
+.section-head-inline {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin-bottom: 0.65rem;
+}
+
+.admin-form {
+  margin-top: 0.9rem;
+}
+
+.section-actions {
+  margin-top: 0.95rem;
+}
+
+.weekday-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  gap: 0.55rem;
+  margin-top: 0.9rem;
+}
+
+.weekday-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 58px;
+  padding: 0.45rem 0.5rem;
+  border-radius: 12px;
+  border: 1.5px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  cursor: pointer;
+  transition: all 0.16s var(--ease);
+}
+
+.weekday-btn.is-closed {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+  color: var(--err-ink);
+}
+
+.wd-name {
+  font-size: 0.86rem;
+  font-weight: 800;
+}
+
+.wd-state {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.checkbox-field {
+  display: flex;
+  align-items: flex-end;
+  padding-bottom: 0.55rem;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.checkbox-label input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+.admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.85rem;
+}
+
+.admin-item-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.admin-item-row.is-disabled {
+  opacity: 0.68;
+}
+
+.svc-admin-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.svc-admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.b-ref-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.new-badge {
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 0.14rem 0.48rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  letter-spacing: 0.06em;
+}
+
+.booking-row-card.is-new {
+  box-shadow: 0 0 0 2px var(--accent), var(--shadow);
+  background: #fffaf1;
+}
+
+.b-contact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-left: auto;
+}
+
+.demo-link-note {
+  margin: 0 0 0.7rem;
+}
+
+.cancel-wa-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.cancel-wa-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.cancel-wa-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+@media (max-width: 680px) {
+  .b-contact-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+}

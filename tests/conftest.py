@@ -43,6 +43,7 @@ def make_settings(tmp_path: Path, test_password: str):
             close_hour=20,
             slot_interval_minutes=30,
             max_advance_days=30,
+            max_active_bookings_per_phone=2,
             salon_tagline="Demo tagline",
             salon_address="Demo address",
             salon_phone_display="+91 00000 00000",

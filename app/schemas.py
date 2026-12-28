@@ -6,10 +6,10 @@ import re
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 BookingStatus = Literal["pending", "confirmed", "completed", "cancelled"]
-SlotReason = Literal["available", "booked", "past", "too_late"]
+SlotReason = Literal["available", "booked", "past", "too_late", "blocked", "weekly_off"]
 
 _TIME_RE = re.compile(r"^\d{2}:\d{2}$")
 _PHONE_ALLOWED_RE = re.compile(r"^[\d\s+\-()]+$")
@@ -36,6 +36,7 @@ class SlotsResponse(BaseModel):
     timezone: str
     service_id: int | None = None
     duration_min: int
+    closed_reason: str | None = None
     slots: list[SlotOut]
 
 
@@ -177,6 +178,9 @@ class BookingAdminOut(BaseModel):
     end_label: str
     notes: str
     status: BookingStatus
+    call_url: str
+    whatsapp_url: str
+    cancel_whatsapp_url: str
     created_at: str
     updated_at: str
 
@@ -208,3 +212,113 @@ class AdminLoginRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
+
+
+class ServiceAdminOut(BaseModel):
+    id: int
+    name: str
+    category: str
+    duration_min: int
+    price_inr: int
+    description: str
+    is_active: bool
+
+
+class ServiceCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=2, max_length=80)
+    category: str = Field(min_length=2, max_length=40)
+    duration_min: int = Field(ge=15, le=240)
+    price_inr: int = Field(ge=0, le=500000)
+    description: str = Field(default="", max_length=250)
+
+    @field_validator("duration_min")
+    @classmethod
+    def validate_duration_step(cls, value: int) -> int:
+        if value % 15 != 0:
+            raise ValueError("Duration must be a multiple of 15 minutes.")
+        return value
+
+
+class ServiceUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, min_length=2, max_length=80)
+    category: str | None = Field(default=None, min_length=2, max_length=40)
+    duration_min: int | None = Field(default=None, ge=15, le=240)
+    price_inr: int | None = Field(default=None, ge=0, le=500000)
+    description: str | None = Field(default=None, max_length=250)
+    is_active: bool | None = None
+
+    @field_validator("duration_min")
+    @classmethod
+    def validate_duration_step(cls, value: int | None) -> int | None:
+        if value is not None and value % 15 != 0:
+            raise ValueError("Duration must be a multiple of 15 minutes.")
+        return value
+
+
+class BlockWindowCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    block_date: date
+    is_full_day: bool = False
+    start_time: str | None = Field(default=None, min_length=5, max_length=5)
+    end_time: str | None = Field(default=None, min_length=5, max_length=5)
+    reason: str = Field(default="", max_length=120)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "BlockWindowCreate":
+        if self.is_full_day:
+            self.start_time = None
+            self.end_time = None
+            return self
+        if not self.start_time or not self.end_time:
+            raise ValueError("Start time and end time are required for partial slot blocks.")
+        if not _TIME_RE.match(self.start_time) or not _TIME_RE.match(self.end_time):
+            raise ValueError("Block times must be in HH:MM format.")
+        sh, sm = int(self.start_time[:2]), int(self.start_time[3:])
+        eh, em = int(self.end_time[:2]), int(self.end_time[3:])
+        if sh > 23 or sm > 59 or eh > 23 or em > 59:
+            raise ValueError("Block time is out of range.")
+        if (sh * 60 + sm) >= (eh * 60 + em):
+            raise ValueError("End time must be after start time.")
+        return self
+
+
+class BlockWindowOut(BaseModel):
+    id: int
+    block_date: str
+    is_full_day: bool
+    start_time: str | None
+    end_time: str | None
+    label: str
+    reason: str
+    created_at: str
+    overlapping_bookings: int = 0
+
+
+class WeeklyOffDayOut(BaseModel):
+    weekday: int
+    name: str
+    is_closed: bool
+
+
+class WeeklyOffUpdate(BaseModel):
+    closed_weekdays: list[int] = Field(default_factory=list)
+
+    @field_validator("closed_weekdays")
+    @classmethod
+    def validate_weekdays(cls, values: list[int]) -> list[int]:
+        deduped = sorted(set(values))
+        for day in deduped:
+            if day < 0 or day > 6:
+                raise ValueError("Weekday must be between 0 (Monday) and 6 (Sunday).")
+        return deduped
+
+
+class AdminAvailabilityResponse(BaseModel):
+    demo_mode: bool
+    weekly_off: list[WeeklyOffDayOut]
+    blocks: list[BlockWindowOut]
