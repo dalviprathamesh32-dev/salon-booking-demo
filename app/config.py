@@ -196,6 +196,6 @@ def load_settings() -> Settings:
         ).strip(),
         google_review_url=os.getenv(
             "GOOGLE_REVIEW_URL",
-            "https://maps.google.com/?q=Kora+Hair+and+Skin+Demo",
+            "https://buildwithpaddy.dev",
         ).strip(),
     )
