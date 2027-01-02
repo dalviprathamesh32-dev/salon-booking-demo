@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#faf7f2">
   <title>Track Booking — {{ app_name }}</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=12">
 </head>
 <body data-demo-mode="{{ 'true' if demo_mode else 'false' }}" data-timezone="{{ timezone }}">
   {% if demo_mode %}
@@ -26,29 +26,26 @@
         </span>
       </a>
       <div class="header-actions">
+        <a href="/staff" class="header-link header-link-soft hide-mobile">Our Team</a>
         <a href="/" class="header-link">&larr; <span class="hide-mobile">Book Appointment</span><span class="show-mobile">Home</span></a>
       </div>
     </div>
   </header>
 
-  <main class="container main-content admin-main">
-    <!-- Lookup Card -->
-    <section id="lookup-view" class="card login-card">
-      <div class="login-icon" aria-hidden="true">
-        <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </div>
-      <p class="eyebrow">No Login Needed</p>
+  <main class="container main-content track-main">
+    <section id="lookup-view" class="card track-card reveal is-visible">
+      <p class="eyebrow">Passwordless Tracking</p>
       <h1 class="login-title">Track Your Booking</h1>
-      <p class="step-subtitle">Enter your booking reference and phone number to check live status or cancel.</p>
+      <p class="step-subtitle">Enter your booking reference and phone number, or open the private tracking link you received after booking.</p>
 
       <form id="lookup-form" novalidate>
         <div class="field">
-          <label for="lookup-ref" class="field-label">Booking Reference *</label>
-          <input type="text" id="lookup-ref" name="reference_code" class="input" placeholder="e.g. KRA-DEMO01" maxlength="24" required autocomplete="off">
+          <label for="lookup-ref" class="field-label">Reference Code *</label>
+          <input type="text" id="lookup-ref" class="input" maxlength="24" placeholder="e.g. KRA-DEMO01" required autocomplete="off">
         </div>
         <div class="field">
           <label for="lookup-phone" class="field-label">Phone Number *</label>
-          <input type="tel" id="lookup-phone" name="customer_phone" class="input" placeholder="e.g. 9000000001" inputmode="tel" maxlength="20" required autocomplete="tel">
+          <input type="tel" id="lookup-phone" class="input" maxlength="20" placeholder="10-digit number used for booking" required inputmode="tel">
         </div>
         <div id="lookup-error" class="alert alert-error hidden" role="alert"></div>
         <button type="submit" id="lookup-btn" class="btn btn-primary btn-lg btn-block">
@@ -56,63 +53,65 @@
           <span id="lookup-spinner" class="spinner hidden" aria-hidden="true"></span>
         </button>
       </form>
-      <p class="micro-note">Tip: After booking, your private tracking link is also included in the WhatsApp message.</p>
     </section>
 
-    <!-- Status Result Card -->
     <section id="status-view" class="card track-card hidden" aria-live="polite">
       <div class="track-head">
         <div>
-          <p class="eyebrow">Live Appointment Status</p>
-          <h1 class="track-title" id="track-service-name"></h1>
-          <p class="b-ref" id="track-ref-line"></p>
+          <p class="eyebrow" id="track-ref-line">Ref: KRA-XXXXXX</p>
+          <h1 class="track-title" id="track-service-name">Service</h1>
         </div>
-        <span id="track-status-badge" class="status-badge"></span>
+        <span id="track-status-badge" class="status-badge status-pending">pending</span>
       </div>
 
-      <!-- Visual Lifecycle Tracker -->
-      <ol id="track-stepper" class="track-lifecycle" aria-label="Booking progress">
-        <li class="lc-step" data-stage="pending">
-          <span class="lc-dot" aria-hidden="true">1</span>
-          <span class="lc-label">Pending</span>
-          <span class="lc-sub">Slot reserved</span>
-        </li>
-        <li class="lc-line" aria-hidden="true"></li>
-        <li class="lc-step" data-stage="confirmed">
-          <span class="lc-dot" aria-hidden="true">2</span>
-          <span class="lc-label">Confirmed</span>
-          <span class="lc-sub">Approved by salon</span>
-        </li>
-        <li class="lc-line" aria-hidden="true"></li>
-        <li class="lc-step" data-stage="completed">
-          <span class="lc-dot" aria-hidden="true">3</span>
-          <span class="lc-label">Completed</span>
-          <span class="lc-sub">Service done</span>
-        </li>
-      </ol>
+      <div id="cancelled-banner" class="alert alert-error hidden">
+        This booking has been cancelled. Your chair &amp; specialist slot is now free.
+      </div>
 
-      <div id="cancelled-banner" class="alert alert-error hidden" role="status">
-        This booking has been cancelled and the time slot is now released.
+      <div id="track-stepper" class="track-lifecycle" aria-label="Booking progress">
+        <div class="lc-step" data-step="pending">
+          <span class="lc-dot">1</span>
+          <span class="lc-label">Pending</span>
+        </div>
+        <div class="lc-line"></div>
+        <div class="lc-step" data-step="confirmed">
+          <span class="lc-dot">2</span>
+          <span class="lc-label">Confirmed</span>
+        </div>
+        <div class="lc-line"></div>
+        <div class="lc-step" data-step="completed">
+          <span class="lc-dot">3</span>
+          <span class="lc-label">Completed</span>
+        </div>
       </div>
 
       <dl id="track-details" class="summary-list"></dl>
 
       <p class="muted-small" id="track-updated"></p>
-
       <div id="track-feedback" class="alert hidden" role="status"></div>
 
-      <div id="cancel-confirm-box" class="cancel-confirm-box hidden">
-        <p><strong>Cancel this booking?</strong> Your reserved time slot will be freed immediately.</p>
-        <div class="cancel-confirm-actions">
-          <button type="button" id="confirm-cancel-btn" class="btn btn-danger-solid btn-sm">Yes, Cancel Booking</button>
-          <button type="button" id="abort-cancel-btn" class="btn btn-secondary btn-sm">Keep Booking</button>
+      <div id="cancel-confirm-box" class="alert alert-error hidden">
+        <p><strong>Cancel this appointment?</strong> Your chair and specialist slot will be released immediately.</p>
+        <div class="track-actions">
+          <button type="button" id="confirm-cancel-btn" class="btn btn-danger-outline btn-sm">Yes, Cancel Booking</button>
+          <button type="button" id="abort-cancel-btn" class="btn btn-secondary btn-sm">Keep Slot</button>
         </div>
+      </div>
+
+      <div id="review-cta-box" class="review-cta-box hidden">
+        <div class="review-cta-copy">
+          <strong>Thank you for visiting!</strong>
+          <span class="muted-small">Loved your service? A quick Google review helps our studio grow.</span>
+        </div>
+        <a id="google-review-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-review btn-sm">
+          &#9733; Leave a Google Review
+        </a>
       </div>
 
       <div class="track-actions">
         <button type="button" id="refresh-status-btn" class="btn btn-secondary">Refresh Status</button>
         <button type="button" id="open-cancel-btn" class="btn btn-danger-outline hidden">Cancel Booking</button>
-        <button type="button" id="check-another-btn" class="btn btn-ghost">Track Another</button>
+        <button type="button" id="check-another-btn" class="btn btn-secondary">Check Another</button>
       </div>
     </section>
   </main>
@@ -126,6 +125,6 @@
     </div>
   </footer>
 
-  <script src="/static/track.js?v=4" defer></script>
+  <script src="/static/track.js?v=10" defer></script>
 </body>
 </html>

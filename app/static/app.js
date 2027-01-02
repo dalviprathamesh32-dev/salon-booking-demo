@@ -3,13 +3,21 @@
 
   const state = {
     services: [],
+    seats: [],
+    staff: [],
     selectedCategory: "All",
     selectedService: null,
     selectedSlot: null,
+    selectedSeat: null, // null = Any Available Chair
+    selectedStaff: null, // null = Any Available Staff
+    availableStaffIds: new Set(),
     bookingDate: document.body.dataset.minDate || "",
     minDate: document.body.dataset.minDate || "",
     maxDate: document.body.dataset.maxDate || "",
     lastRefCode: "",
+    slotRequestId: 0,
+    floorRequestId: 0,
+    autoAdvancedOnInit: false,
   };
 
   const el = {
@@ -27,9 +35,16 @@
     slotHelper: document.getElementById("slot-helper"),
     stepDatetime: document.getElementById("step-datetime"),
     stepDetails: document.getElementById("step-details"),
+    floorMapMount: document.getElementById("floor-map-mount"),
+    seatInspector: document.getElementById("seat-inspector"),
+    selectedSeatBadge: document.getElementById("selected-seat-badge"),
+    selectedStaffBadge: document.getElementById("selected-staff-badge"),
+    staffPickerList: document.getElementById("staff-picker-list"),
     selectionSummary: document.getElementById("selection-summary"),
     ticketService: document.getElementById("ticket-service"),
     ticketDatetime: document.getElementById("ticket-datetime"),
+    ticketSeat: document.getElementById("ticket-seat"),
+    ticketStaff: document.getElementById("ticket-staff"),
     ticketPrice: document.getElementById("ticket-price"),
     bookingForm: document.getElementById("booking-form"),
     customerName: document.getElementById("customer-name"),
@@ -57,6 +72,20 @@
 
   let toastTimer = null;
 
+  const floorMap = window.KoraFloorMap.createFloorMapController({
+    mountEl: el.floorMapMount,
+    inspectorEl: el.seatInspector,
+    onSelectSeat(seat) {
+      state.selectedSeat = seat;
+      updateSummaryUI();
+      showToast(`Selected ${seat.name} (Floor ${seat.floor_number})`);
+    },
+    onClearSeat() {
+      state.selectedSeat = null;
+      updateSummaryUI();
+    },
+  });
+
   function showToast(message, isError = false) {
     if (!el.toast) return;
     clearTimeout(toastTimer);
@@ -76,14 +105,7 @@
   }
 
   function initScrollEffects() {
-    window.addEventListener(
-      "scroll",
-      () => {
-        el.header.classList.toggle("scrolled", window.scrollY > 12);
-      },
-      { passive: true }
-    );
-
+    window.addEventListener("scroll", () => el.header.classList.toggle("scrolled", window.scrollY > 12), { passive: true });
     const nodes = document.querySelectorAll(".reveal");
     if (!("IntersectionObserver" in window)) {
       nodes.forEach((n) => n.classList.add("is-visible"));
@@ -103,24 +125,27 @@
     nodes.forEach((n) => observer.observe(n));
   }
 
+  function zoneShortLabel(zone) {
+    if (zone === "tattoo") return "Floor 1 · Tattoo Pod";
+    if (zone === "lounge") return "Floor 2 · Lounge Suite";
+    return "Floor 1 · Quick Chair";
+  }
+
   function updateStepper() {
     const items = el.stepper.querySelectorAll(".stepper-item");
     const hasSvc = Boolean(state.selectedService);
     const hasSlot = Boolean(state.selectedSlot);
-
     items.forEach((item) => {
       const step = Number(item.dataset.step);
       item.classList.remove("active", "done");
-      if (step === 1) {
-        item.classList.add(hasSvc ? "done" : "active");
-      } else if (step === 2) {
+      if (step === 1) item.classList.add(hasSvc ? "done" : "active");
+      else if (step === 2) {
         if (hasSlot) item.classList.add("done");
         else if (hasSvc) item.classList.add("active");
       } else if (step === 3 && hasSlot) {
         item.classList.add("active");
       }
     });
-
     el.fill1.classList.toggle("filled", hasSvc);
     el.fill2.classList.toggle("filled", hasSlot);
   }
@@ -129,57 +154,18 @@
     const parts = isoDate.split("-").map(Number);
     if (parts.length !== 3) return isoDate;
     const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
-    return d.toLocaleDateString("en-IN", {
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-      timeZone: "UTC",
-    });
-  }
-
-  function renderQuickDates() {
-    if (!state.minDate) return;
-    const [y, m, d] = state.minDate.split("-").map(Number);
-    el.quickDates.replaceChildren();
-
-    for (let offset = 0; offset < 7; offset += 1) {
-      const dt = new Date(Date.UTC(y, m - 1, d + offset));
-      const iso = dt.toISOString().slice(0, 10);
-      if (state.maxDate && iso > state.maxDate) break;
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "date-chip" + (state.bookingDate === iso ? " active" : "");
-
-      const daySpan = document.createElement("span");
-      daySpan.className = "dc-day";
-      daySpan.textContent =
-        offset === 0
-          ? "Today"
-          : offset === 1
-          ? "Tmrw"
-          : dt.toLocaleDateString("en-IN", { weekday: "short", timeZone: "UTC" });
-
-      const numSpan = document.createElement("span");
-      numSpan.className = "dc-num";
-      numSpan.textContent = dt.toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
-
-      btn.append(daySpan, numSpan);
-      btn.addEventListener("click", () => {
-        state.bookingDate = iso;
-        el.bookingDate.value = iso;
-        state.selectedSlot = null;
-        clearError();
-        renderQuickDates();
-        updateSummaryUI();
-        loadSlots();
-      });
-      el.quickDates.appendChild(btn);
-    }
+    return d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
   }
 
   function updateSummaryUI() {
     updateStepper();
+    el.selectedSeatBadge.textContent = state.selectedSeat
+      ? `${state.selectedSeat.name} (Floor ${state.selectedSeat.floor_number})`
+      : "Any Available Chair";
+    el.selectedStaffBadge.textContent = state.selectedStaff
+      ? state.selectedStaff.name
+      : "Any Available Staff";
+
     if (!state.selectedService) {
       el.selectionSummary.classList.add("hidden");
       el.stickyBar.classList.remove("visible");
@@ -198,6 +184,10 @@
 
     el.ticketService.textContent = `${state.selectedService.name} (${state.selectedService.duration_min} min)`;
     el.ticketDatetime.textContent = `${formatDisplayDate(state.bookingDate)} at ${state.selectedSlot.label}`;
+    el.ticketSeat.textContent = state.selectedSeat
+      ? `${state.selectedSeat.name} · ${state.selectedSeat.spot_label}`
+      : `Any Free (${zoneShortLabel(state.selectedService.seat_zone)})`;
+    el.ticketStaff.textContent = state.selectedStaff ? state.selectedStaff.name : "Any Available Specialist";
     el.ticketPrice.textContent = `₹${state.selectedService.price_inr}`;
     el.selectionSummary.classList.remove("hidden");
 
@@ -206,6 +196,37 @@
     el.stickyCta.href = "#step-details";
     el.stickyCta.textContent = "Continue →";
     el.stickyBar.classList.add("visible");
+  }
+
+  function renderQuickDates() {
+    if (!state.minDate) return;
+    const [y, m, d] = state.minDate.split("-").map(Number);
+    el.quickDates.replaceChildren();
+    for (let offset = 0; offset < 7; offset += 1) {
+      const dt = new Date(Date.UTC(y, m - 1, d + offset));
+      const iso = dt.toISOString().slice(0, 10);
+      if (state.maxDate && iso > state.maxDate) break;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "date-chip" + (state.bookingDate === iso ? " active" : "");
+      const daySpan = document.createElement("span");
+      daySpan.className = "dc-day";
+      daySpan.textContent = offset === 0 ? "Today" : offset === 1 ? "Tmrw" : dt.toLocaleDateString("en-IN", { weekday: "short", timeZone: "UTC" });
+      const numSpan = document.createElement("span");
+      numSpan.className = "dc-num";
+      numSpan.textContent = dt.toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+      btn.append(daySpan, numSpan);
+      btn.addEventListener("click", () => {
+        state.bookingDate = iso;
+        el.bookingDate.value = iso;
+        state.selectedSlot = null;
+        clearError();
+        renderQuickDates();
+        updateSummaryUI();
+        loadSlots();
+      });
+      el.quickDates.appendChild(btn);
+    }
   }
 
   function renderCategories() {
@@ -226,11 +247,9 @@
   }
 
   function renderServices() {
-    const filtered =
-      state.selectedCategory === "All"
-        ? state.services
-        : state.services.filter((s) => s.category === state.selectedCategory);
-
+    const filtered = state.selectedCategory === "All"
+      ? state.services
+      : state.services.filter((s) => s.category === state.selectedCategory);
     el.servicesList.replaceChildren();
     filtered.forEach((svc) => {
       const isSelected = state.selectedService && state.selectedService.id === svc.id;
@@ -240,11 +259,9 @@
 
       const top = document.createElement("div");
       top.className = "service-top";
-
       const name = document.createElement("span");
       name.className = "service-name";
       name.textContent = svc.name;
-
       const price = document.createElement("span");
       price.className = "service-price";
       price.textContent = `₹${svc.price_inr}`;
@@ -252,18 +269,18 @@
 
       const meta = document.createElement("div");
       meta.className = "service-meta";
-
       const catBadge = document.createElement("span");
       catBadge.className = "service-badge";
       catBadge.textContent = svc.category;
-
+      const zoneTag = document.createElement("span");
+      zoneTag.className = `zone-mini zone-mini-${svc.seat_zone}`;
+      zoneTag.textContent = zoneShortLabel(svc.seat_zone);
       const dur = document.createElement("span");
       dur.textContent = `${svc.duration_min} min`;
-
       const selPill = document.createElement("span");
       selPill.className = "service-selected-pill";
       selPill.textContent = "✓ Selected";
-      meta.append(catBadge, dur, selPill);
+      meta.append(catBadge, zoneTag, dur, selPill);
 
       const desc = document.createElement("p");
       desc.className = "service-desc";
@@ -273,8 +290,17 @@
       card.addEventListener("click", () => {
         state.selectedService = svc;
         state.selectedSlot = null;
+        state.selectedSeat = null;
+        const qualified = state.staff.filter((m) => m.service_ids.includes(svc.id));
+        if (qualified.length === 1) {
+          state.selectedStaff = qualified[0];
+        } else if (state.selectedStaff && !qualified.some((m) => m.id === state.selectedStaff.id)) {
+          state.selectedStaff = null;
+        }
         clearError();
+        floorMap.setServiceZone(svc.seat_zone);
         renderServices();
+        renderStaffPicker();
         updateSummaryUI();
         loadSlots();
         el.stepDatetime.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -283,11 +309,85 @@
     });
   }
 
+  function renderStaffPicker() {
+    el.staffPickerList.replaceChildren();
+    if (!state.selectedService) return;
+    const svcId = state.selectedService.id;
+    const qualified = state.staff.filter((m) => m.service_ids.includes(svcId));
+
+    // Single specialist for this service (e.g. Tattoo, Makeup/Spa, Nails) -> auto-recommend cleanly!
+    if (qualified.length === 1) {
+      const solo = qualified[0];
+      state.selectedStaff = solo;
+      const busyAtSlot = state.selectedSlot && state.availableStaffIds.size > 0 && !state.availableStaffIds.has(solo.id);
+      const card = document.createElement("div");
+      card.className = "staff-pick-card selected" + (busyAtSlot ? " is-busy" : "");
+      const title = document.createElement("strong");
+      title.textContent = solo.name;
+      const sub = document.createElement("span");
+      sub.className = "muted-small";
+      sub.textContent = busyAtSlot
+        ? `${solo.specialty_tag} · Busy at ${state.selectedSlot.label}`
+        : `${solo.specialty_tag} · ${solo.experience_years}y exp · Recommended`;
+      card.append(title, sub);
+      el.staffPickerList.appendChild(card);
+      return;
+    }
+
+    if (qualified.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "muted-small";
+      empty.textContent = "No active specialist assigned to this service yet.";
+      el.staffPickerList.appendChild(empty);
+      return;
+    }
+
+    const anyCard = document.createElement("button");
+    anyCard.type = "button";
+    anyCard.className = "staff-pick-card" + (state.selectedStaff === null ? " selected" : "");
+    const anyTitle = document.createElement("strong");
+    anyTitle.textContent = "Any Available Specialist";
+    const anySub = document.createElement("span");
+    anySub.className = "muted-small";
+    anySub.textContent = `${qualified.length} specialists available`;
+    anyCard.append(anyTitle, anySub);
+    anyCard.addEventListener("click", () => {
+      state.selectedStaff = null;
+      renderStaffPicker();
+      updateSummaryUI();
+      loadSlots();
+    });
+    el.staffPickerList.appendChild(anyCard);
+
+    qualified.forEach((member) => {
+      const isSelected = state.selectedStaff && state.selectedStaff.id === member.id;
+      const busyAtSlot = state.selectedSlot && state.availableStaffIds.size > 0 && !state.availableStaffIds.has(member.id);
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "staff-pick-card" + (isSelected ? " selected" : "") + (busyAtSlot ? " is-busy" : "");
+      const title = document.createElement("strong");
+      title.textContent = member.name;
+      const sub = document.createElement("span");
+      sub.className = "muted-small";
+      sub.textContent = busyAtSlot
+        ? `${member.specialty_tag} · Busy at ${state.selectedSlot.label}`
+        : `${member.specialty_tag} · ${member.experience_years}y exp`;
+      card.append(title, sub);
+      card.addEventListener("click", () => {
+        state.selectedStaff = member;
+        renderStaffPicker();
+        updateSummaryUI();
+        loadSlots();
+      });
+      el.staffPickerList.appendChild(card);
+    });
+  }
+
   function renderSlotSkeletons() {
     el.slotsContainer.replaceChildren();
     const grid = document.createElement("div");
     grid.className = "slots-skeleton-grid";
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       const box = document.createElement("div");
       box.className = "skeleton-slot";
       grid.appendChild(box);
@@ -312,9 +412,7 @@
       return;
     }
     const groups = { Morning: [], Afternoon: [], Evening: [] };
-    slots.forEach((slot) => {
-      groups[slotPeriod(slot.time)].push(slot);
-    });
+    slots.forEach((slot) => groups[slotPeriod(slot.time)].push(slot));
 
     let totalOpen = 0;
     Object.entries(groups).forEach(([period, list]) => {
@@ -324,21 +422,18 @@
 
       const section = document.createElement("div");
       section.className = "slot-group";
-
       const head = document.createElement("div");
       head.className = "slot-group-head";
-
-      const label = document.createElement("span");
-      label.textContent = period;
-
-      const count = document.createElement("span");
-      count.className = "slot-group-count";
-      count.textContent = openInGroup > 0 ? `${openInGroup} open` : "Full";
-      head.append(label, count);
+      head.append(
+        Object.assign(document.createElement("span"), { textContent: period }),
+        Object.assign(document.createElement("span"), {
+          className: "slot-group-count",
+          textContent: openInGroup > 0 ? `${openInGroup} open` : "Full",
+        })
+      );
 
       const grid = document.createElement("div");
       grid.className = "slots-grid";
-
       list.forEach((slot) => {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -349,26 +444,22 @@
           if (slot.reason === "past") btn.title = "Already passed (IST)";
           else if (slot.reason === "too_late") btn.title = "Service would end after closing time";
           else if (slot.reason === "weekly_off") btn.title = "Salon weekly off";
-          else if (slot.reason === "blocked") btn.title = "Blocked by salon";
-          else btn.title = "Overlaps an existing booking";
+          else if (slot.reason === "blocked") btn.title = "Blocked / maintenance";
+          else if (slot.reason === "staff_unavailable") btn.title = "Selected specialist unavailable / on leave";
+          else btn.title = "No free chair or specialist for this duration";
         } else {
-          if (state.selectedSlot && state.selectedSlot.time === slot.time) {
-            btn.classList.add("selected");
-          }
+          if (state.selectedSlot && state.selectedSlot.time === slot.time) btn.classList.add("selected");
           btn.addEventListener("click", () => {
             state.selectedSlot = slot;
             clearError();
             el.slotsContainer.querySelectorAll(".slot-btn.selected").forEach((n) => n.classList.remove("selected"));
             btn.classList.add("selected");
             updateSummaryUI();
-            if (window.innerWidth < 720) {
-              setTimeout(() => el.stepDetails.scrollIntoView({ behavior: "smooth", block: "start" }), 180);
-            }
+            loadFloorAvailability();
           });
         }
         grid.appendChild(btn);
       });
-
       section.append(head, grid);
       el.slotsContainer.appendChild(section);
     });
@@ -376,50 +467,145 @@
     if (totalOpen === 0) {
       const empty = document.createElement("p");
       empty.className = "muted-text";
-      empty.textContent = "No slots left for this service on this day. Tap tomorrow or another quick date above.";
+      empty.textContent = "No open slots match this selection. Try switching date, chair, or choosing Any Available Specialist.";
       el.slotsContainer.appendChild(empty);
     }
   }
 
-  async function loadServices() {
+  async function loadFloorAvailability() {
+    if (!state.selectedService || !state.selectedSlot || !state.bookingDate) {
+      state.availableStaffIds = new Set();
+      floorMap.setAvailability([], false);
+      renderStaffPicker();
+      return;
+    }
+    const reqId = ++state.floorRequestId;
+    const params = new URLSearchParams({
+      booking_date: state.bookingDate,
+      slot_time: state.selectedSlot.time,
+      service_id: String(state.selectedService.id),
+    });
     try {
-      const res = await fetch("/api/services");
-      if (!res.ok) throw new Error("Unable to load services right now.");
-      state.services = await res.json();
-      renderCategories();
-      if (state.services.length > 0 && !state.selectedService) {
-        state.selectedService = state.services[0];
-      }
-      renderServices();
+      const res = await fetch(`/api/floor-availability?${params.toString()}`);
+      if (!res.ok || reqId !== state.floorRequestId) return;
+      const data = await res.json();
+      state.availableStaffIds = new Set(data.available_staff_ids || []);
+      floorMap.setAvailability(data.seats || [], true);
+      renderStaffPicker();
       updateSummaryUI();
-      await loadSlots();
-    } catch (err) {
-      el.servicesList.textContent = err.message || "Could not load services.";
+    } catch {
+      /* keep last good state */
     }
   }
 
   async function loadSlots() {
     if (!state.selectedService || !state.bookingDate) return;
+    const reqId = ++state.slotRequestId;
     el.slotHelper.textContent =
-      `Showing ${state.selectedService.duration_min}-min slots for ${state.selectedService.name} (${document.body.dataset.timezone}).`;
+      `Showing ${state.selectedService.duration_min}-min slots for ${state.selectedService.name} · ${zoneShortLabel(state.selectedService.seat_zone)} (${document.body.dataset.timezone}).`;
     renderSlotSkeletons();
 
     const params = new URLSearchParams({
       booking_date: state.bookingDate,
       service_id: String(state.selectedService.id),
     });
+    if (state.selectedSeat) params.set("seat_id", String(state.selectedSeat.id));
+    if (state.selectedStaff) params.set("staff_id", String(state.selectedStaff.id));
 
     try {
       const res = await fetch(`/api/slots?${params.toString()}`);
       const data = await res.json();
+      if (reqId !== state.slotRequestId) return; // Ignore stale race-condition responses!
       if (!res.ok) {
         el.slotsContainer.textContent = data.detail || "Unable to load slots.";
         return;
       }
+      if (state.selectedSlot && !data.slots.some((s) => s.time === state.selectedSlot.time && s.available)) {
+        state.selectedSlot = null;
+      }
+
+      // First-load conversion polish: if Today is closed/full (e.g. after 8 PM), auto-advance to next open day
+      if (!state.autoAdvancedOnInit) {
+        state.autoAdvancedOnInit = true;
+        const hasOpenToday = Array.isArray(data.slots) && data.slots.some((s) => s.available);
+        if (!hasOpenToday && state.bookingDate === state.minDate) {
+          const [y, m, d] = state.minDate.split("-").map(Number);
+          for (let offset = 1; offset <= 6; offset += 1) {
+            const nextIso = new Date(Date.UTC(y, m - 1, d + offset)).toISOString().slice(0, 10);
+            if (state.maxDate && nextIso > state.maxDate) break;
+            const probeParams = new URLSearchParams({
+              booking_date: nextIso,
+              service_id: String(state.selectedService.id),
+            });
+            if (state.selectedSeat) probeParams.set("seat_id", String(state.selectedSeat.id));
+            if (state.selectedStaff) probeParams.set("staff_id", String(state.selectedStaff.id));
+            const probeRes = await fetch(`/api/slots?${probeParams.toString()}`);
+            if (!probeRes.ok) continue;
+            const probeData = await probeRes.json();
+            if (Array.isArray(probeData.slots) && probeData.slots.some((s) => s.available)) {
+              state.bookingDate = nextIso;
+              el.bookingDate.value = nextIso;
+              renderQuickDates();
+              renderGroupedSlots(probeData.slots, probeData.closed_reason || null);
+              el.slotHelper.textContent =
+                `Today is closed or full — showing next open day (${formatDisplayDate(nextIso)}).`;
+              updateSummaryUI();
+              await loadFloorAvailability();
+              return;
+            }
+          }
+        }
+      }
+
       renderGroupedSlots(data.slots, data.closed_reason || null);
       updateSummaryUI();
+      await loadFloorAvailability();
     } catch {
-      el.slotsContainer.textContent = "Network error while checking slots. Please refresh.";
+      if (reqId === state.slotRequestId) {
+        el.slotsContainer.textContent = "Network error while checking slots. Please refresh.";
+      }
+    }
+  }
+
+  async function bootstrap() {
+    try {
+      const [svcRes, seatRes, staffRes] = await Promise.all([
+        fetch("/api/services"),
+        fetch("/api/seats"),
+        fetch("/api/staff"),
+      ]);
+      if (!svcRes.ok || !seatRes.ok || !staffRes.ok) {
+        throw new Error("Unable to load salon schedule right now.");
+      }
+      state.services = await svcRes.json();
+      state.seats = await seatRes.json();
+      state.staff = await staffRes.json();
+
+      floorMap.setSeats(state.seats);
+
+      // Deep-link support from /staff page: /?staff=<id>
+      const urlParams = new URLSearchParams(window.location.search);
+      const deepStaffId = Number(urlParams.get("staff"));
+      const matchedStaff = deepStaffId ? state.staff.find((m) => m.id === deepStaffId) : null;
+
+      if (matchedStaff && matchedStaff.service_ids.length > 0) {
+        state.selectedStaff = matchedStaff;
+        state.selectedService = state.services.find((s) => s.id === matchedStaff.service_ids[0]) || state.services[0];
+        showToast(`Booking with ${matchedStaff.name}`);
+      } else if (state.services.length > 0) {
+        state.selectedService = state.services[0];
+      }
+
+      if (state.selectedService) {
+        floorMap.setServiceZone(state.selectedService.seat_zone);
+      }
+      renderCategories();
+      renderServices();
+      renderStaffPicker();
+      updateSummaryUI();
+      await loadSlots();
+    } catch (err) {
+      el.servicesList.textContent = err.message || "Could not load services.";
     }
   }
 
@@ -439,6 +625,9 @@
 
     const rows = [
       ["Service", `${result.service_name} (${result.duration_min} min)`],
+      ["Floor", result.floor],
+      ["Chair / Suite", result.seat_name],
+      ["Specialist", result.staff_name],
       ["Price", `₹${result.price_inr}`],
       ["Date", formatDisplayDate(result.booking_date)],
       ["Time", `${result.slot_label} – ${result.end_label}`],
@@ -459,9 +648,7 @@
 
     el.whatsappLink.href = result.whatsapp_url;
     el.whatsappNote.textContent = result.whatsapp_note;
-    if (el.trackLink && result.track_url) {
-      el.trackLink.href = result.track_url;
-    }
+    if (el.trackLink && result.track_url) el.trackLink.href = result.track_url;
 
     el.bookingSteps.classList.add("hidden");
     el.stepper.classList.add("hidden");
@@ -478,9 +665,7 @@
       await navigator.clipboard.writeText(state.lastRefCode);
       el.copyRefBtn.textContent = "Copied!";
       showToast("Booking reference copied.");
-      setTimeout(() => {
-        el.copyRefBtn.textContent = "Copy";
-      }, 1800);
+      setTimeout(() => { el.copyRefBtn.textContent = "Copy"; }, 1800);
     } catch {
       showToast("Could not copy automatically.", true);
     }
@@ -498,11 +683,7 @@
   el.bookingForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     clearError();
-
-    if (!state.selectedService) {
-      showError("Please choose a service first.");
-      return;
-    }
+    if (!state.selectedService) return showError("Please choose a service first.");
     if (!state.selectedSlot) {
       showError("Please pick an available time slot.");
       el.stepDatetime.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -523,21 +704,25 @@
     }
 
     el.submitBtn.disabled = true;
-    el.submitBtnText.textContent = "Reserving Slot…";
+    el.submitBtnText.textContent = "Reserving Chair…";
     el.submitSpinner.classList.remove("hidden");
+
+    const body = {
+      service_id: state.selectedService.id,
+      customer_name: name,
+      customer_phone: phone,
+      booking_date: state.bookingDate,
+      slot_time: state.selectedSlot.time,
+      notes: el.customerNotes.value.trim(),
+    };
+    if (state.selectedSeat) body.seat_id = state.selectedSeat.id;
+    if (state.selectedStaff) body.staff_id = state.selectedStaff.id;
 
     try {
       const res = await fetch("/api/bookings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          service_id: state.selectedService.id,
-          customer_name: name,
-          customer_phone: phone,
-          booking_date: state.bookingDate,
-          slot_time: state.selectedSlot.time,
-          notes: el.customerNotes.value.trim(),
-        }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -561,6 +746,8 @@
 
   el.bookAnotherBtn.addEventListener("click", async () => {
     state.selectedSlot = null;
+    state.selectedSeat = null;
+    floorMap.resetSelection();
     el.confirmationCard.classList.add("hidden");
     if (el.heroSection) el.heroSection.classList.remove("hidden");
     if (el.bookingIntro) el.bookingIntro.classList.remove("hidden");
@@ -573,5 +760,5 @@
 
   initScrollEffects();
   renderQuickDates();
-  loadServices();
+  bootstrap();
 })();

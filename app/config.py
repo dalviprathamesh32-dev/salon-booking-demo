@@ -53,6 +53,10 @@ class Settings:
     admin_password_hash: str
     admin_password: str
     demo_login_hint_password: str
+    demo_manager_username: str
+    demo_manager_hint_password: str
+    demo_staff_username: str
+    demo_staff_hint_password: str
     demo_whatsapp_number: str
     booking_rate_limit: str
     login_rate_limit: str
@@ -63,9 +67,11 @@ class Settings:
     slot_interval_minutes: int
     max_advance_days: int
     max_active_bookings_per_phone: int
+    max_seats: int
     salon_tagline: str
     salon_address: str
     salon_phone_display: str
+    google_review_url: str
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -81,7 +87,46 @@ class Settings:
 
     @property
     def show_demo_hint(self) -> bool:
-        return self.demo_mode and bool(self.demo_login_hint_password)
+        return self.demo_mode and bool(
+            self.demo_login_hint_password
+            or self.demo_manager_hint_password
+            or self.demo_staff_hint_password
+        )
+
+    @property
+    def demo_role_hints(self) -> list[dict[str, str]]:
+        """Return demo login hints strictly when DEMO_MODE=true and env hint is set."""
+        if not self.demo_mode:
+            return []
+        hints: list[dict[str, str]] = []
+        if self.demo_login_hint_password:
+            hints.append(
+                {
+                    "role": "admin",
+                    "role_label": "Admin (Owner)",
+                    "username": self.admin_username,
+                    "password": self.demo_login_hint_password,
+                }
+            )
+        if self.demo_manager_hint_password:
+            hints.append(
+                {
+                    "role": "manager",
+                    "role_label": "Manager",
+                    "username": self.demo_manager_username,
+                    "password": self.demo_manager_hint_password,
+                }
+            )
+        if self.demo_staff_hint_password:
+            hints.append(
+                {
+                    "role": "staff",
+                    "role_label": "Staff (Rohan)",
+                    "username": self.demo_staff_username,
+                    "password": self.demo_staff_hint_password,
+                }
+            )
+        return hints
 
     def validate_runtime(self) -> None:
         """Fail fast on missing critical secrets instead of using hardcoded defaults."""
@@ -122,6 +167,10 @@ def load_settings() -> Settings:
         admin_password_hash=os.getenv("ADMIN_PASSWORD_HASH", "").strip(),
         admin_password=os.getenv("ADMIN_PASSWORD", ""),
         demo_login_hint_password=os.getenv("DEMO_LOGIN_HINT_PASSWORD", ""),
+        demo_manager_username=os.getenv("DEMO_MANAGER_USERNAME", "manager").strip() or "manager",
+        demo_manager_hint_password=os.getenv("DEMO_MANAGER_HINT_PASSWORD", ""),
+        demo_staff_username=os.getenv("DEMO_STAFF_USERNAME", "rohan").strip() or "rohan",
+        demo_staff_hint_password=os.getenv("DEMO_STAFF_HINT_PASSWORD", ""),
         demo_whatsapp_number=_clean_whatsapp_number(os.getenv("DEMO_WHATSAPP_NUMBER")),
         booking_rate_limit=os.getenv("BOOKING_RATE_LIMIT", "5/minute").strip(),
         login_rate_limit=os.getenv("LOGIN_RATE_LIMIT", "5/minute").strip(),
@@ -132,9 +181,10 @@ def load_settings() -> Settings:
         slot_interval_minutes=_parse_int(os.getenv("SLOT_INTERVAL_MINUTES"), 30, min_val=15, max_val=120),
         max_advance_days=_parse_int(os.getenv("MAX_ADVANCE_DAYS"), 30, min_val=1, max_val=90),
         max_active_bookings_per_phone=_parse_int(os.getenv("MAX_ACTIVE_BOOKINGS_PER_PHONE"), 2, min_val=1, max_val=20),
+        max_seats=_parse_int(os.getenv("MAX_SEATS"), 10, min_val=1, max_val=50),
         salon_tagline=os.getenv(
             "SALON_TAGLINE",
-            "Precision haircuts, skin care & grooming — one chair, unhurried attention.",
+            "Two floors of unhurried care — express grooming, private tattoo pods & luxury suites.",
         ).strip(),
         salon_address=os.getenv(
             "SALON_ADDRESS",
@@ -143,5 +193,9 @@ def load_settings() -> Settings:
         salon_phone_display=os.getenv(
             "SALON_PHONE_DISPLAY",
             "+91 00000 00000 (Demo Placeholder)",
+        ).strip(),
+        google_review_url=os.getenv(
+            "GOOGLE_REVIEW_URL",
+            "https://maps.google.com/?q=Kora+Hair+and+Skin+Demo",
         ).strip(),
     )

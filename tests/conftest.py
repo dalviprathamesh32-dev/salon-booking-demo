@@ -1,4 +1,4 @@
-"""Pytest fixtures with isolated temporary SQLite DB and reset rate limiter."""
+"""Pytest fixtures with isolated temporary SQLite DB, 3 role passwords, and reset rate limiter."""
 
 from __future__ import annotations
 
@@ -15,11 +15,21 @@ from app.main import create_app
 
 @pytest.fixture()
 def test_password() -> str:
-    return "TestOnlyPass!987"
+    return "TestAdminPass!987"
 
 
 @pytest.fixture()
-def make_settings(tmp_path: Path, test_password: str):
+def manager_password() -> str:
+    return "TestMgrPass!654"
+
+
+@pytest.fixture()
+def staff_password() -> str:
+    return "TestStaffPass!321"
+
+
+@pytest.fixture()
+def make_settings(tmp_path: Path, test_password: str, manager_password: str, staff_password: str):
     def _factory(**overrides) -> Settings:
         defaults = dict(
             app_name="Kora Hair & Skin (Demo Salon)",
@@ -34,9 +44,13 @@ def make_settings(tmp_path: Path, test_password: str):
             admin_password_hash=hash_password(test_password),
             admin_password="",
             demo_login_hint_password=test_password,
+            demo_manager_username="manager",
+            demo_manager_hint_password=manager_password,
+            demo_staff_username="rohan",
+            demo_staff_hint_password=staff_password,
             demo_whatsapp_number="910000000000",
             booking_rate_limit="5/minute",
-            login_rate_limit="5/minute",
+            login_rate_limit="10/minute",
             track_rate_limit="30/minute",
             public_base_url="",
             open_hour=10,
@@ -44,9 +58,11 @@ def make_settings(tmp_path: Path, test_password: str):
             slot_interval_minutes=30,
             max_advance_days=30,
             max_active_bookings_per_phone=2,
+            max_seats=10,
             salon_tagline="Demo tagline",
             salon_address="Demo address",
             salon_phone_display="+91 00000 00000",
+            google_review_url="https://maps.google.com/?q=Kora+Demo+Review",
         )
         defaults.update(overrides)
         return Settings(**defaults)

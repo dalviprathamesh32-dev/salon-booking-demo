@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#faf7f2">
+  <meta name="description" content="Meet the specialists at {{ app_name }} — view skills, experience, and book your preferred stylist or artist directly.">
+  <title>Our Team — {{ app_name }}</title>
+  <link rel="stylesheet" href="/static/styles.css?v=12">
+</head>
+<body data-demo-mode="{{ 'true' if demo_mode else 'false' }}">
+  {% if demo_mode %}
+  <div class="demo-banner" role="status">
+    <span class="demo-dot" aria-hidden="true"></span>
+    <span><strong>DEMO ONLY:</strong> Sample staff profiles for demonstration. No real bookings are placed.</span>
+  </div>
+  {% endif %}
+
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">K</span>
+        <span class="brand-text">
+          <span class="brand-name">Kora Hair &amp; Skin</span>
+          <span class="brand-sub">Our Specialists</span>
+        </span>
+      </a>
+      <div class="header-actions">
+        <a href="/" class="header-link">&larr; <span class="hide-mobile">Book Appointment</span><span class="show-mobile">Book</span></a>
+        <a href="/admin" class="header-link header-link-soft"><span class="hide-mobile">Team Portal</span><span class="show-mobile">Portal</span></a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content staff-main">
+    <section class="staff-hero reveal is-visible">
+      <p class="eyebrow">Two Floors &bull; {{ total_staff }} Specialists</p>
+      <h1 class="section-heading">Meet the People Behind Your Chair</h1>
+      <p class="step-subtitle staff-lead">
+        Check each artist’s specialties, experience, and floor before booking. Tap <strong>Book with Specialist</strong> to jump straight to their live available slots.
+      </p>
+      <div class="floor-jump-row">
+        <a href="#floor-1-team" class="chip active">1st Floor: Express &amp; Tattoo</a>
+        <a href="#floor-2-team" class="chip">2nd Floor: Makeup &amp; Nails</a>
+      </div>
+    </section>
+
+    <section id="floor-1-team" class="staff-floor-section reveal is-visible">
+      <div class="floor-section-head">
+        <div>
+          <p class="eyebrow">Level 01 &bull; 4 Quick Chairs + 2 Private Tattoo Pods</p>
+          <h2 class="step-title">{{ floor1_label }}</h2>
+        </div>
+        <img src="/static/floor1-iso.jpg" alt="Kora 1st Floor Express and Tattoo Studio" class="floor-mini-photo">
+      </div>
+      <div class="staff-grid">
+        {% for member in floor1_staff %}
+        <article class="card staff-card">
+          <div class="staff-card-top">
+            <div class="staff-avatar avatar-tone-{{ loop.index0 % 5 }}" aria-hidden="true">{{ member.name.split()[0][0] }}{{ member.name.split()[-1][0] }}</div>
+            <div class="staff-head-meta">
+              <h3 class="staff-name">{{ member.name }}</h3>
+              <p class="staff-role">{{ member.role_title }}</p>
+              <div class="staff-badges">
+                <span class="zone-pill">{{ member.specialty_tag }}</span>
+                <span class="exp-pill">{{ member.experience_years }} yrs exp</span>
+              </div>
+            </div>
+          </div>
+          <p class="staff-bio">{{ member.bio }}</p>
+          <div class="staff-services-wrap">
+            <span class="staff-services-label">Services handled</span>
+            <div class="staff-services-pills">
+              {% for svc in member.services %}
+              <span class="svc-pill svc-zone-{{ svc.seat_zone }}">{{ svc.name }}</span>
+              {% endfor %}
+            </div>
+          </div>
+          <div class="staff-card-footer">
+            <a href="/?staff={{ member.id }}" class="btn btn-primary btn-block">Book with {{ member.name.split()[0] }} &rarr;</a>
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section id="floor-2-team" class="staff-floor-section reveal is-visible">
+      <div class="floor-section-head">
+        <div>
+          <p class="eyebrow">Level 02 &bull; 4 Luxury Lounge Suites (1.5–3 hr)</p>
+          <h2 class="step-title">{{ floor2_label }}</h2>
+        </div>
+        <img src="/static/floor2-iso.jpg" alt="Kora 2nd Floor Luxury Makeup and Nails Lounge" class="floor-mini-photo">
+      </div>
+      <div class="staff-grid">
+        {% for member in floor2_staff %}
+        <article class="card staff-card">
+          <div class="staff-card-top">
+            <div class="staff-avatar avatar-tone-{{ (loop.index0 + 3) % 5 }}" aria-hidden="true">{{ member.name.split()[0][0] }}{{ member.name.split()[-1][0] }}</div>
+            <div class="staff-head-meta">
+              <h3 class="staff-name">{{ member.name }}</h3>
+              <p class="staff-role">{{ member.role_title }}</p>
+              <div class="staff-badges">
+                <span class="zone-pill zone-pill-lounge">{{ member.specialty_tag }}</span>
+                <span class="exp-pill">{{ member.experience_years }} yrs exp</span>
+              </div>
+            </div>
+          </div>
+          <p class="staff-bio">{{ member.bio }}</p>
+          <div class="staff-services-wrap">
+            <span class="staff-services-label">Services handled</span>
+            <div class="staff-services-pills">
+              {% for svc in member.services %}
+              <span class="svc-pill svc-zone-{{ svc.seat_zone }}">{{ svc.name }}</span>
+              {% endfor %}
+            </div>
+          </div>
+          <div class="staff-card-footer">
+            <a href="/?staff={{ member.id }}" class="btn btn-primary btn-block">Book with {{ member.name.split()[0] }} &rarr;</a>
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Demo built by <a href="https://buildwithpaddy.dev" target="_blank" rel="noopener noreferrer">buildwithpaddy.dev</a></p>
+      <a href="/">Back to Booking &rarr;</a>
+    </div>
+  </footer>
+</body>
+</html>

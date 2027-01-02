@@ -33,6 +33,8 @@
     abortCancelBtn: document.getElementById("abort-cancel-btn"),
     refreshBtn: document.getElementById("refresh-status-btn"),
     openCancelBtn: document.getElementById("open-cancel-btn"),
+    reviewCtaBox: document.getElementById("review-cta-box"),
+    googleReviewLink: document.getElementById("google-review-link"),
     checkAnotherBtn: document.getElementById("check-another-btn"),
     toast: document.getElementById("track-toast"),
   };
@@ -126,6 +128,9 @@
 
     el.details.replaceChildren();
     const rows = [
+      ["Floor", booking.floor || "1st Floor"],
+      ["Chair / Suite", booking.seat_name || "Assigned Chair"],
+      ["Specialist", booking.staff_name || "Assigned Specialist"],
       ["Date", formatDisplayDate(booking.booking_date)],
       ["Time", `${booking.slot_label} – ${booking.end_label}`],
       ["Duration", `${booking.duration_min} min`],
@@ -151,6 +156,11 @@
     el.updated.textContent = `Last updated: ${formatUpdated(booking.updated_at)} (${booking.timezone})`;
     el.cancelConfirmBox.classList.add("hidden");
     el.openCancelBtn.classList.toggle("hidden", !booking.can_cancel);
+    if (el.reviewCtaBox && el.googleReviewLink) {
+      const showReview = booking.status === "completed" && Boolean(booking.google_review_url);
+      el.reviewCtaBox.classList.toggle("hidden", !showReview);
+      if (showReview) el.googleReviewLink.href = booking.google_review_url;
+    }
 
     el.lookupView.classList.add("hidden");
     el.statusView.classList.remove("hidden");

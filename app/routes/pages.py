@@ -7,6 +7,8 @@ from datetime import timedelta
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
+from app.db import connect_db, ensure_demo_reset_if_due
+from app.services.booking_service import FLOOR_LABELS, list_public_staff
 from app.time_utils import format_12h, get_local_today
 
 router = APIRouter(include_in_schema=False)
@@ -33,6 +35,36 @@ def customer_page(request: Request) -> HTMLResponse:
             "max_date": max_date.isoformat(),
             "timezone": settings.app_timezone,
             "reset_hours": round(settings.demo_reset_minutes / 60, 1),
+        },
+    )
+
+
+@router.get("/staff", response_class=HTMLResponse)
+def staff_page(request: Request) -> HTMLResponse:
+    settings = request.app.state.settings
+    templates = request.app.state.templates
+    conn = connect_db(settings)
+    try:
+        ensure_demo_reset_if_due(conn, settings)
+        staff_members = list_public_staff(conn)
+    finally:
+        conn.close()
+
+    floor1_staff = [s for s in staff_members if int(s["home_floor"]) == 1]
+    floor2_staff = [s for s in staff_members if int(s["home_floor"]) == 2]
+
+    return templates.TemplateResponse(
+        request=request,
+        name="staff.html",
+        context={
+            "app_name": settings.app_name,
+            "demo_mode": settings.demo_mode,
+            "timezone": settings.app_timezone,
+            "floor1_label": FLOOR_LABELS[1],
+            "floor2_label": FLOOR_LABELS[2],
+            "floor1_staff": floor1_staff,
+            "floor2_staff": floor2_staff,
+            "total_staff": len(staff_members),
         },
     )
 
@@ -65,8 +97,8 @@ def admin_page(request: Request) -> HTMLResponse:
             "demo_mode": settings.demo_mode,
             "timezone": settings.app_timezone,
             "show_demo_hint": settings.show_demo_hint,
-            "demo_hint_username": settings.admin_username if settings.show_demo_hint else "",
-            "demo_hint_password": settings.demo_login_hint_password if settings.show_demo_hint else "",
+            "demo_role_hints": settings.demo_role_hints,
             "reset_minutes": settings.demo_reset_minutes,
+            "max_seats": settings.max_seats,
         },
     )

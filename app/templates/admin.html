@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#faf7f2">
-  <title>Admin Dashboard — {{ app_name }}</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <title>Team Portal — {{ app_name }}</title>
+  <link rel="stylesheet" href="/static/styles.css?v=12">
 </head>
 <body data-demo-mode="{{ 'true' if demo_mode else 'false' }}" data-timezone="{{ timezone }}">
   {% if demo_mode %}
   <div class="demo-banner" role="status">
     <span class="demo-dot" aria-hidden="true"></span>
-    <span><strong>DEMO ADMIN:</strong> Sample data only. Phones are masked, Call/WhatsApp buttons use a placeholder number, and demo data auto-resets every {{ reset_minutes }} min.</span>
+    <span><strong>DEMO PORTAL:</strong> Test Admin, Manager &amp; Staff logins. Phones stay masked, Call/WhatsApp use placeholder number, and demo resets every {{ reset_minutes }} min.</span>
   </div>
   {% endif %}
 
@@ -22,10 +22,11 @@
         <span class="brand-mark" aria-hidden="true">K</span>
         <span class="brand-text">
           <span class="brand-name">Kora Hair &amp; Skin</span>
-          <span class="brand-sub">Admin Panel</span>
+          <span class="brand-sub">Team Portal</span>
         </span>
       </a>
       <div class="header-actions">
+        <a href="/staff" class="header-link header-link-soft hide-mobile">Our Team</a>
         <a href="/" class="header-link">&larr; <span class="hide-mobile">Customer Page</span><span class="show-mobile">Home</span></a>
         <button type="button" id="logout-btn" class="btn btn-secondary btn-sm hidden">Logout</button>
       </div>
@@ -38,15 +39,20 @@
       <div class="login-icon" aria-hidden="true">
         <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
       </div>
-      <p class="eyebrow">Protected Access</p>
-      <h1 class="login-title">Owner Login</h1>
-      <p class="step-subtitle">Sign in to manage bookings, block slots/weekly off, and edit services.</p>
+      <p class="eyebrow">Role-Based Access &bull; Admin · Manager · Staff</p>
+      <h1 class="login-title">Team Portal Login</h1>
+      <p class="step-subtitle">Sign in with your assigned role to manage bookings, leave approvals, chairs, or team permissions.</p>
 
-      {% if show_demo_hint %}
+      {% if show_demo_hint and demo_role_hints %}
       <div class="hint-box">
-        <strong>Demo Login Hint</strong>
-        <div class="hint-row"><span>Username</span><code>{{ demo_hint_username }}</code></div>
-        <div class="hint-row"><span>Password</span><code>{{ demo_hint_password }}</code></div>
+        <strong>Demo Login Accounts</strong>
+        {% for h in demo_role_hints %}
+        <div class="hint-role-row">
+          <span class="role-badge role-{{ h.role }}">{{ h.role_label }}</span>
+          <span class="hint-creds"><code>{{ h.username }}</code> / <code>{{ h.password }}</code></span>
+          <button type="button" class="btn-link-fill demo-fill-btn" data-user="{{ h.username }}" data-pass="{{ h.password }}">Fill</button>
+        </div>
+        {% endfor %}
       </div>
       {% endif %}
 
@@ -74,8 +80,8 @@
     <section id="dashboard-view" class="hidden">
       <div class="dashboard-head">
         <div>
-          <p class="eyebrow">Live Salon Control &bull; {{ timezone }}</p>
-          <h1 class="dash-title">Owner Dashboard</h1>
+          <p class="eyebrow"><span id="role-badge-head" class="role-badge role-admin">Admin</span> &bull; {{ timezone }}</p>
+          <h1 class="dash-title" id="dash-title">Owner Dashboard</h1>
           <p class="muted-small" id="sync-meta">Auto-refresh: every 30s</p>
           <p class="muted-small" id="reset-meta"></p>
         </div>
@@ -83,16 +89,20 @@
           <button type="button" id="sound-toggle-btn" class="btn btn-secondary btn-sm" aria-pressed="false">Sound: Off</button>
           <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">Refresh</button>
           {% if demo_mode %}
-          <button type="button" id="reset-demo-btn" class="btn btn-danger-outline btn-sm">Reset Demo Data</button>
+          <button type="button" id="reset-demo-btn" class="btn btn-danger-outline btn-sm hidden">Reset Demo Data</button>
           {% endif %}
         </div>
       </div>
 
-      <!-- Admin Tab Navigation -->
-      <nav class="admin-tabs" aria-label="Admin sections">
-        <button type="button" class="admin-tab active" data-tab="bookings">Bookings</button>
-        <button type="button" class="admin-tab" data-tab="availability">Blocks &amp; Off Days</button>
-        <button type="button" class="admin-tab" data-tab="services">Services</button>
+      <!-- Role-Gated Tab Navigation -->
+      <nav class="admin-tabs" aria-label="Portal sections">
+        <button type="button" class="admin-tab hidden" data-tab="overview" id="tab-btn-overview">Overview</button>
+        <button type="button" class="admin-tab active" data-tab="bookings" id="tab-btn-bookings">Bookings</button>
+        <button type="button" class="admin-tab" data-tab="leave" id="tab-btn-leave">Leave Requests <span id="leave-pending-badge" class="tab-badge hidden">0</span></button>
+        <button type="button" class="admin-tab hidden" data-tab="availability" id="tab-btn-availability">Blocks &amp; Off Days</button>
+        <button type="button" class="admin-tab hidden" data-tab="services" id="tab-btn-services">Services</button>
+        <button type="button" class="admin-tab hidden" data-tab="seats" id="tab-btn-seats">Chairs &amp; Floors</button>
+        <button type="button" class="admin-tab hidden" data-tab="team" id="tab-btn-team">Team &amp; Roles</button>
       </nav>
 
       <div id="admin-feedback" class="alert hidden" role="status" aria-live="polite"></div>
@@ -109,6 +119,52 @@
           </a>
           <button type="button" id="dismiss-cancel-wa-btn" class="btn btn-secondary btn-sm">Dismiss</button>
         </div>
+      </div>
+
+      <!-- TAB 0: ADMIN OVERVIEW & REVENUE (OWNER ONLY) -->
+      <div id="tab-overview" class="admin-tab-panel hidden">
+        <div class="kpi-grid owner-kpi-grid" aria-label="Owner business metrics">
+          <div class="kpi-card kpi-card-ok">
+            <span class="kpi-label">Today Completed</span>
+            <strong class="kpi-value kpi-confirmed" id="ov-today-completed">0</strong>
+          </div>
+          <div class="kpi-card kpi-card-ok">
+            <span class="kpi-label">Today Revenue</span>
+            <strong class="kpi-value" id="ov-today-revenue">&#8377;0</strong>
+          </div>
+          <div class="kpi-card kpi-card-warn">
+            <span class="kpi-label" id="ov-month-clients-label">Monthly Completed</span>
+            <strong class="kpi-value" id="ov-month-completed">0</strong>
+          </div>
+          <div class="kpi-card kpi-card-warn">
+            <span class="kpi-label" id="ov-month-rev-label">Monthly Revenue</span>
+            <strong class="kpi-value" id="ov-month-revenue">&#8377;0</strong>
+          </div>
+        </div>
+
+        <div class="overview-split">
+          <article class="card admin-section-card">
+            <h2 class="admin-section-title">Revenue by Floor / Zone</h2>
+            <p class="step-subtitle" id="ov-zone-sub">Completed services this month</p>
+            <div id="ov-zone-list" class="admin-list"></div>
+          </article>
+
+          <article class="card admin-section-card">
+            <h2 class="admin-section-title">Specialist Performance</h2>
+            <p class="step-subtitle">Completed clients &amp; revenue this month</p>
+            <div id="ov-staff-list" class="admin-list"></div>
+          </article>
+        </div>
+
+        <article class="card admin-section-card">
+          <div class="ov-live-strip">
+            <div>
+              <strong id="ov-live-active">0 active today</strong>
+              <span class="muted-small" id="ov-live-pending">0 pending confirmation &bull; 0 pending leave requests</span>
+            </div>
+            <span class="zone-mini">Manager handles daily bookings &amp; leaves</span>
+          </div>
+        </article>
       </div>
 
       <!-- TAB 1: BOOKINGS -->
@@ -141,9 +197,17 @@
             <button type="button" class="chip" data-status="cancelled">Cancelled</button>
           </div>
           <div class="filter-right">
+            <select id="filter-floor" class="input input-sm hidden" aria-label="Filter by floor">
+              <option value="">All Floors</option>
+              <option value="1">1st Floor</option>
+              <option value="2">2nd Floor</option>
+            </select>
+            <select id="filter-staff" class="input input-sm hidden" aria-label="Filter by staff">
+              <option value="">All Staff</option>
+            </select>
             <div class="search-wrap">
               <label for="search-input" class="sr-only">Search bookings</label>
-              <input type="search" id="search-input" class="input input-sm search-input" placeholder="Search name or ref…">
+              <input type="search" id="search-input" class="input input-sm search-input" placeholder="Search name, ref, chair…">
             </div>
             <div class="date-filter">
               <label for="filter-date" class="field-label sr-only">Filter by date</label>
@@ -154,7 +218,7 @@
         </div>
 
         {% if demo_mode %}
-        <p class="muted-small demo-link-note">Demo safety: Call &amp; WhatsApp buttons use the configured placeholder number, never real customer phones.</p>
+        <p class="muted-small demo-link-note">Demo safety: Call &amp; WhatsApp buttons use the configured placeholder number across all roles.</p>
         {% endif %}
 
         <div id="bookings-container" class="bookings-list" aria-live="polite">
@@ -163,11 +227,59 @@
         </div>
       </div>
 
-      <!-- TAB 2: AVAILABILITY (WEEKLY OFF + SLOT / DAY BLOCKS) -->
+      <!-- TAB 2: LEAVE REQUESTS -->
+      <div id="tab-leave" class="admin-tab-panel hidden">
+        <article class="card admin-section-card" id="leave-form-card">
+          <h2 class="admin-section-title" id="leave-form-title">Request Time Off / Leave</h2>
+          <p class="step-subtitle">Submit an unavailable window. Once approved by a Manager or Admin, your chair schedule blocks automatically across all floors.</p>
+          <form id="leave-form" novalidate class="admin-form">
+            <div class="form-grid">
+              <div class="field hidden" id="leave-staff-field">
+                <label for="leave-staff-select" class="field-label">Staff Member *</label>
+                <select id="leave-staff-select" class="input"></select>
+              </div>
+              <div class="field">
+                <label for="leave-date" class="field-label">Date *</label>
+                <input type="date" id="leave-date" class="input" required>
+              </div>
+              <div class="field checkbox-field">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="leave-full-day" checked>
+                  <span>Full day unavailable</span>
+                </label>
+              </div>
+            </div>
+            <div id="leave-time-row" class="form-grid hidden">
+              <div class="field">
+                <label for="leave-start" class="field-label">From Time *</label>
+                <input type="time" id="leave-start" class="input" value="14:00">
+              </div>
+              <div class="field">
+                <label for="leave-end" class="field-label">To Time *</label>
+                <input type="time" id="leave-end" class="input" value="17:00">
+              </div>
+            </div>
+            <div class="field">
+              <label for="leave-reason" class="field-label">Reason *</label>
+              <input type="text" id="leave-reason" class="input" maxlength="200" placeholder="e.g. Medical checkup, family event" required>
+            </div>
+            <button type="submit" id="submit-leave-btn" class="btn btn-primary btn-sm">Submit Leave Request</button>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Leave Request Queue</h2>
+          <div id="leave-list" class="admin-list">
+            <p class="muted-text">No leave requests yet.</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- TAB 3: AVAILABILITY (SCOPED BLOCKS & WEEKLY OFF) -->
       <div id="tab-availability" class="admin-tab-panel hidden">
         <article class="card admin-section-card">
-          <h2 class="admin-section-title">Weekly Off Days</h2>
-          <p class="step-subtitle">Toggle days when the salon is regularly closed. All 7 days default to Open.</p>
+          <h2 class="admin-section-title">Weekly Off Days (Entire Salon)</h2>
+          <p class="step-subtitle">Toggle weekdays when both floors are closed. All 7 days default to Open.</p>
           <div id="weekly-off-grid" class="weekday-grid"></div>
           <div class="section-actions">
             <button type="button" id="save-weekly-off-btn" class="btn btn-primary btn-sm">Save Weekly Off</button>
@@ -175,10 +287,21 @@
         </article>
 
         <article class="card admin-section-card">
-          <h2 class="admin-section-title">Block a Slot or Full Day</h2>
-          <p class="step-subtitle">Close a specific date for a holiday, lunch break, or personal work.</p>
+          <h2 class="admin-section-title">Block Salon or Chair Maintenance</h2>
+          <p class="step-subtitle">Close the whole salon for a holiday, or block one chair for maintenance. (Staff time off goes through Leave Requests; removing staff is under Team &amp; Roles.)</p>
           <form id="block-form" novalidate class="admin-form">
             <div class="form-grid">
+              <div class="field">
+                <label for="block-scope" class="field-label">Scope *</label>
+                <select id="block-scope" class="input">
+                  <option value="salon">Entire Salon</option>
+                  <option value="seat">Specific Chair / Suite</option>
+                </select>
+              </div>
+              <div class="field hidden" id="block-seat-field">
+                <label for="block-seat-select" class="field-label">Chair / Suite *</label>
+                <select id="block-seat-select" class="input"></select>
+              </div>
               <div class="field">
                 <label for="block-date" class="field-label">Date *</label>
                 <input type="date" id="block-date" class="input" required>
@@ -202,7 +325,7 @@
             </div>
             <div class="field">
               <label for="block-reason" class="field-label">Reason <span class="label-optional">(Optional)</span></label>
-              <input type="text" id="block-reason" class="input" maxlength="120" placeholder="e.g. Lunch break, Staff holiday">
+              <input type="text" id="block-reason" class="input" maxlength="120" placeholder="e.g. AC maintenance, lunch break">
             </div>
             <button type="submit" id="add-block-btn" class="btn btn-primary btn-sm">Add Block</button>
           </form>
@@ -216,13 +339,13 @@
         </article>
       </div>
 
-      <!-- TAB 3: SERVICES MANAGEMENT -->
+      <!-- TAB 4: SERVICES (ADMIN ONLY) -->
       <div id="tab-services" class="admin-tab-panel hidden">
         <article class="card admin-section-card">
           <div class="section-head-inline">
             <div>
-              <h2 class="admin-section-title" id="service-form-title">Add New Service</h2>
-              <p class="step-subtitle">Editing price, duration, or name only affects new bookings — past bookings keep their original price.</p>
+              <h2 class="admin-section-title" id="service-form-title">Add New Service (Admin Only)</h2>
+              <p class="step-subtitle">Editing price, duration, zone, or name only affects new bookings — past bookings keep their snapshot.</p>
             </div>
             <button type="button" id="cancel-edit-svc-btn" class="btn btn-secondary btn-sm hidden">Cancel Edit</button>
           </div>
@@ -236,10 +359,18 @@
               </div>
               <div class="field">
                 <label for="svc-category" class="field-label">Category *</label>
-                <input type="text" id="svc-category" class="input" maxlength="40" placeholder="e.g. Hair, Skin, Grooming" required>
+                <input type="text" id="svc-category" class="input" maxlength="40" placeholder="e.g. Hair, Skin, Tattoo, Nails" required>
               </div>
               <div class="field">
-                <label for="svc-duration" class="field-label">Duration (minutes, multiple of 15) *</label>
+                <label for="svc-zone" class="field-label">Floor Zone *</label>
+                <select id="svc-zone" class="input">
+                  <option value="quick">Floor 1 — Quick Chairs (≤ 60 min)</option>
+                  <option value="tattoo">Floor 1 — Private Tattoo Pods</option>
+                  <option value="lounge">Floor 2 — Luxury Lounge Suites (1.5–3 hr)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="svc-duration" class="field-label">Duration (min, step 15) *</label>
                 <input type="number" id="svc-duration" class="input" min="15" max="240" step="15" value="30" required>
               </div>
               <div class="field">
@@ -262,6 +393,154 @@
           </div>
         </article>
       </div>
+
+      <!-- TAB 5: CHAIRS & FLOORS (ADMIN ONLY, MAX_SEATS CAPPED) -->
+      <div id="tab-seats" class="admin-tab-panel hidden">
+        <article class="card admin-section-card">
+          <div class="section-head-inline">
+            <div>
+              <h2 class="admin-section-title">Chair &amp; Floor Plan Quota (Admin Only)</h2>
+              <p class="step-subtitle">Hard seat cap protects performance and plan pricing. Need more chairs? Upgrade your plan to raise the cap.</p>
+            </div>
+            <span class="quota-pill" id="seat-quota-pill">0 / {{ max_seats }} Seats</span>
+          </div>
+          <div class="quota-bar-track"><div class="quota-bar-fill" id="seat-quota-fill"></div></div>
+
+          <form id="seat-form" novalidate class="admin-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="seat-name" class="field-label">Chair / Suite Name *</label>
+                <input type="text" id="seat-name" class="input" maxlength="40" placeholder="e.g. Chair 5" required>
+              </div>
+              <div class="field">
+                <label for="seat-floor" class="field-label">Floor *</label>
+                <select id="seat-floor" class="input">
+                  <option value="1">1st Floor — Express &amp; Tattoo</option>
+                  <option value="2">2nd Floor — Makeup &amp; Nails Lounge</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="seat-zone" class="field-label">Zone *</label>
+                <select id="seat-zone" class="input">
+                  <option value="quick">Quick Styling Chair</option>
+                  <option value="tattoo">Private Tattoo Pod</option>
+                  <option value="lounge">Luxury Lounge Suite</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="seat-spot" class="field-label">Location Label *</label>
+                <input type="text" id="seat-spot" class="input" maxlength="80" placeholder="e.g. Window Side · Quiet Corner" required>
+              </div>
+            </div>
+            <button type="submit" id="add-seat-btn" class="btn btn-primary btn-sm">Add Chair / Suite</button>
+            <p class="muted-small hidden" id="seat-limit-msg">Seat limit reached. Contact support to upgrade your plan for extra chairs or floors.</p>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Configured Chairs &amp; Suites</h2>
+          <div id="admin-seats-list" class="admin-list">
+            <p class="muted-text">Loading seats…</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- TAB 6: TEAM & ROLES (ADMIN ONLY — STAFF CRUD, USERS & GRANT/REVOKE) -->
+      <div id="tab-team" class="admin-tab-panel hidden">
+        <article class="card admin-section-card">
+          <div class="section-head-inline">
+            <div>
+              <h2 class="admin-section-title" id="staff-form-title">Add Staff Member (Admin Only)</h2>
+              <p class="step-subtitle">Add specialists per service (e.g. a 2nd Tattoo Artist). Disabling/firing a staff member hides them from bookings and immediately revokes their portal login.</p>
+            </div>
+            <button type="button" id="cancel-edit-staff-btn" class="btn btn-secondary btn-sm hidden">Cancel Edit</button>
+          </div>
+          <form id="staff-form" novalidate class="admin-form">
+            <input type="hidden" id="staff-edit-id" value="">
+            <div class="form-grid">
+              <div class="field">
+                <label for="staff-name-input" class="field-label">Full Name *</label>
+                <input type="text" id="staff-name-input" class="input" maxlength="60" placeholder="e.g. Arjun Kapoor" required>
+              </div>
+              <div class="field">
+                <label for="staff-role-input" class="field-label">Role Title *</label>
+                <input type="text" id="staff-role-input" class="input" maxlength="60" placeholder="e.g. Tattoo Artist" required>
+              </div>
+              <div class="field">
+                <label for="staff-tag-input" class="field-label">Specialty Tag *</label>
+                <input type="text" id="staff-tag-input" class="input" maxlength="50" placeholder="e.g. Fine-Line Ink" required>
+              </div>
+              <div class="field">
+                <label for="staff-exp-input" class="field-label">Experience (Years) *</label>
+                <input type="number" id="staff-exp-input" class="input" min="0" max="50" value="3" required>
+              </div>
+              <div class="field">
+                <label for="staff-floor-input" class="field-label">Home Floor *</label>
+                <select id="staff-floor-input" class="input">
+                  <option value="1">1st Floor — Express &amp; Tattoo</option>
+                  <option value="2">2nd Floor — Makeup &amp; Nails Lounge</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="staff-bio-input" class="field-label">Short Bio <span class="label-optional">(Optional)</span></label>
+              <textarea id="staff-bio-input" class="input textarea" rows="2" maxlength="250" placeholder="Shown on /staff profile card"></textarea>
+            </div>
+            <div class="field">
+              <span class="field-label">Services Handled *</span>
+              <div id="staff-skills-grid" class="perm-grid"></div>
+            </div>
+            <button type="submit" id="save-staff-btn" class="btn btn-primary btn-sm">Add Staff Member</button>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Staff Directory (Active / Removed)</h2>
+          <div id="admin-staff-list" class="admin-list">
+            <p class="muted-text">Loading staff…</p>
+          </div>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Create Portal Login (Manager / Staff)</h2>
+          <p class="step-subtitle">Grant or revoke permissions anytime. Disabling an account or resetting its password logs that user out immediately.</p>
+          <form id="user-form" novalidate class="admin-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="user-username" class="field-label">Username *</label>
+                <input type="text" id="user-username" class="input" maxlength="32" placeholder="e.g. priya_staff" required>
+              </div>
+              <div class="field">
+                <label for="user-display" class="field-label">Display Name *</label>
+                <input type="text" id="user-display" class="input" maxlength="80" placeholder="e.g. Priya Nair" required>
+              </div>
+              <div class="field">
+                <label for="user-role" class="field-label">Role *</label>
+                <select id="user-role" class="input">
+                  <option value="manager">Manager</option>
+                  <option value="staff">Staff</option>
+                </select>
+              </div>
+              <div class="field hidden" id="user-staff-link-field">
+                <label for="user-staff-link" class="field-label">Link to Staff Profile *</label>
+                <select id="user-staff-link" class="input"></select>
+              </div>
+              <div class="field">
+                <label for="user-password" class="field-label">Initial Password (min 6 chars) *</label>
+                <input type="password" id="user-password" class="input" minlength="6" maxlength="128" placeholder="Set strong password" required>
+              </div>
+            </div>
+            <button type="submit" id="create-user-btn" class="btn btn-primary btn-sm">Create Account</button>
+          </form>
+        </article>
+
+        <article class="card admin-section-card">
+          <h2 class="admin-section-title">Portal Accounts &amp; Permissions (Grant / Revoke)</h2>
+          <div id="admin-users-list" class="admin-list">
+            <p class="muted-text">Loading users…</p>
+          </div>
+        </article>
+      </div>
     </section>
   </main>
 
@@ -270,10 +549,10 @@
   <footer class="site-footer">
     <div class="container footer-inner">
       <p>Demo built by <a href="https://buildwithpaddy.dev" target="_blank" rel="noopener noreferrer">buildwithpaddy.dev</a></p>
-      <span>Phone numbers {% if demo_mode %}masked in demo mode{% else %}visible to owner{% endif %}</span>
+      <span>Phone numbers {% if demo_mode %}masked in demo mode{% else %}visible to authorized staff{% endif %}</span>
     </div>
   </footer>
 
-  <script src="/static/admin.js?v=6" defer></script>
+  <script src="/static/admin.js?v=10" defer></script>
 </body>
 </html>

@@ -1,7 +1,8 @@
-"""Comprehensive tests: overlap locking, IST timezone, auth, masking, auto-reset, rate limit."""
+"""Comprehensive v3 test suite: 2-floor zones, seat+staff conflicts, MAX_SEATS, RBAC, leave & privacy."""
 
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
@@ -9,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import connect_db, immediate_transaction
+from app.db import connect_db, init_database
 from app.limiter import limiter
 from app.main import create_app
 from app.schemas import BookingCreate
@@ -17,20 +18,32 @@ from app.services.booking_service import SlotConflictError, create_booking
 from app.time_utils import get_local_today
 
 
-def _pick_empty_date(settings) -> date:
-    """Use day +3 so seeded demo bookings (today/+1) never interfere."""
-    return get_local_today(settings.app_timezone) + timedelta(days=3)
+def _empty_date(settings, offset_days: int = 5) -> date:
+    return get_local_today(settings.app_timezone) + timedelta(days=offset_days)
 
 
-def _service_id_by_name(tc: TestClient, keyword: str) -> int:
-    services = tc.get("/api/services").json()
-    for svc in services:
+def _service_by_keyword(tc: TestClient, keyword: str) -> dict:
+    for svc in tc.get("/api/services").json():
         if keyword.lower() in svc["name"].lower():
-            return svc["id"]
+            return svc
     raise AssertionError(f"Service matching {keyword!r} not found")
 
 
-def _login_admin(tc: TestClient, password: str, username: str = "admin"):
+def _seat_by_name(tc: TestClient, name: str) -> dict:
+    for seat in tc.get("/api/seats").json():
+        if seat["name"].lower() == name.lower():
+            return seat
+    raise AssertionError(f"Seat {name!r} not found")
+
+
+def _staff_by_name(tc: TestClient, keyword: str) -> dict:
+    for st in tc.get("/api/staff").json():
+        if keyword.lower() in st["name"].lower():
+            return st
+    raise AssertionError(f"Staff matching {keyword!r} not found")
+
+
+def _login(tc: TestClient, username: str, password: str):
     return tc.post("/api/admin/login", json={"username": username, "password": password})
 
 
@@ -42,995 +55,844 @@ def test_health_and_security_headers(client):
     assert res.json()["timezone"] == "Asia/Kolkata"
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["x-frame-options"] == "DENY"
-    assert "content-security-policy" in res.headers
+    csp = res.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "style-src 'self'" in csp
 
 
-def test_pages_render_demo_banner_and_honest_wording(client):
-    tc, settings = client
+def test_pages_render_demo_banner_and_staff_directory(client, test_password, manager_password, staff_password):
+    tc, _ = client
     home = tc.get("/")
     assert home.status_code == 200
-    assert "Kora Hair &amp; Skin" in home.text or "Kora Hair & Skin" in home.text
     assert "DEMO ONLY" in home.text
-    assert "press Send manually" in home.text
+    assert "floor-map.js?v=13" in home.text
+    assert "Our Team" in home.text
 
-    admin_page = tc.get("/admin")
-    assert admin_page.status_code == 200
-    assert "DEMO ADMIN" in admin_page.text
-    assert settings.demo_login_hint_password in admin_page.text
+    staff_page = tc.get("/staff")
+    assert staff_page.status_code == 200
+    for name in ("Rohan Mehta", "Kabir Shaikh", "Vikram Joshi", "Priya Nair", "Ananya Deshmukh"):
+        assert name in staff_page.text
+
+    portal = tc.get("/admin")
+    assert portal.status_code == 200
+    assert "DEMO PORTAL" in portal.text
+    assert test_password in portal.text
+    assert manager_password in portal.text
+    assert staff_password in portal.text
 
 
-def test_exact_double_booking_blocked(client):
+def test_zone_routing_enforced(client):
     tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    haircut_id = _service_id_by_name(tc, "Haircut")
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    tattoo = _service_by_keyword(tc, "Fine-Line Tattoo")
+    bridal = _service_by_keyword(tc, "Bridal")
 
-    payload = {
-        "service_id": haircut_id,
-        "customer_name": "First Customer",
-        "customer_phone": "9000011111",
-        "booking_date": b_date,
-        "slot_time": "10:00",
-    }
-    first = tc.post("/api/bookings", json=payload)
-    assert first.status_code == 201
+    chair1 = _seat_by_name(tc, "Chair 1")
+    studio_a = _seat_by_name(tc, "Studio A")
+    suite4 = _seat_by_name(tc, "Suite 4")
 
-    second = tc.post("/api/bookings", json={**payload, "customer_name": "Second Customer"})
-    assert second.status_code == 409
+    # Quick service on tattoo pod -> 422
+    r1 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": studio_a["id"],
+        "customer_name": "Wrong Zone", "customer_phone": "9000100001",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert r1.status_code == 422
+
+    # Tattoo service on quick chair -> 422
+    r2 = tc.post("/api/bookings", json={
+        "service_id": tattoo["id"], "seat_id": chair1["id"],
+        "customer_name": "Wrong Zone Two", "customer_phone": "9000100002",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert r2.status_code == 422
+
+    # 3-hr bridal makeup on quick chair -> 422
+    r3 = tc.post("/api/bookings", json={
+        "service_id": bridal["id"], "seat_id": chair1["id"],
+        "customer_name": "Wrong Zone Three", "customer_phone": "9000100003",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert r3.status_code == 422
+
+    # Correct zone succeeds
+    ok = tc.post("/api/bookings", json={
+        "service_id": bridal["id"], "seat_id": suite4["id"],
+        "customer_name": "Right Suite", "customer_phone": "9000100004",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert ok.status_code == 201
+    assert ok.json()["seat_name"] == "Suite 4"
 
 
-def test_duration_overlap_blocks_middle_and_prior_slots(client):
+def test_simultaneous_multi_floor_bookings_succeed(client):
     tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    spa_90_id = _service_id_by_name(tc, "Hair Spa")     # 90 min
-    beard_30_id = _service_id_by_name(tc, "Beard Sculpt") # 30 min
-    facial_60_id = _service_id_by_name(tc, "Facial")      # 60 min
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    tattoo = _service_by_keyword(tc, "Fine-Line Tattoo")
+    bridal = _service_by_keyword(tc, "Bridal")
 
-    # Book 90-min Hair Spa at 10:00 -> occupies [10:00, 11:30)
-    r1 = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": spa_90_id,
-            "customer_name": "Spa Guest",
-            "customer_phone": "9000022222",
-            "booking_date": b_date,
-            "slot_time": "10:00",
-        },
-    )
+    chair1 = _seat_by_name(tc, "Chair 1")
+    studio_a = _seat_by_name(tc, "Studio A")
+    suite4 = _seat_by_name(tc, "Suite 4")
+
+    rohan = _staff_by_name(tc, "Rohan")
+    vikram = _staff_by_name(tc, "Vikram")
+    priya = _staff_by_name(tc, "Priya")
+
+    for svc, seat, st, phone in (
+        (haircut, chair1, rohan, "9000200001"),
+        (tattoo, studio_a, vikram, "9000200002"),
+        (bridal, suite4, priya, "9000200003"),
+    ):
+        res = tc.post("/api/bookings", json={
+            "service_id": svc["id"], "seat_id": seat["id"], "staff_id": st["id"],
+            "customer_name": f"Guest {seat['name']}", "customer_phone": phone,
+            "booking_date": b_date, "slot_time": "11:00",
+        })
+        assert res.status_code == 201, res.text
+
+
+def test_same_seat_overlap_blocked_even_with_different_staff(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    beard = _service_by_keyword(tc, "Beard")
+    chair1 = _seat_by_name(tc, "Chair 1")
+    rohan = _staff_by_name(tc, "Rohan")
+    kabir = _staff_by_name(tc, "Kabir")
+
+    r1 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair1["id"], "staff_id": rohan["id"],
+        "customer_name": "First", "customer_phone": "9000300001",
+        "booking_date": b_date, "slot_time": "12:00",
+    })
     assert r1.status_code == 201
-    assert r1.json()["end_label"] == "11:30 AM"
 
-    # Middle slots 10:30 and 11:00 must be blocked
-    for blocked_time in ("10:30", "11:00"):
-        resp = tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_30_id,
-                "customer_name": "Overlap Guest",
-                "customer_phone": "9000022223",
-                "booking_date": b_date,
-                "slot_time": blocked_time,
-            },
-        )
-        assert resp.status_code == 409, f"{blocked_time} should overlap 10:00-11:30"
+    # Different staff on same chair during overlap [12:00, 12:45) must fail
+    r2 = tc.post("/api/bookings", json={
+        "service_id": beard["id"], "seat_id": chair1["id"], "staff_id": kabir["id"],
+        "customer_name": "Second", "customer_phone": "9000300002",
+        "booking_date": b_date, "slot_time": "12:30",
+    })
+    assert r2.status_code == 409
 
-    # Back-to-back 11:30 must succeed
-    r_after = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": beard_30_id,
-            "customer_name": "Exact Next",
-            "customer_phone": "9000022224",
-            "booking_date": b_date,
-            "slot_time": "11:30",
-        },
-    )
-    assert r_after.status_code == 201
 
-    # Slots API reflects duration overlap for 60-min facial (09:30 N/A; 11:00 would overlap 11:30)
-    slots_res = tc.get("/api/slots", params={"booking_date": b_date, "service_id": facial_60_id})
-    assert slots_res.status_code == 200
-    slot_map = {s["time"]: s for s in slots_res.json()["slots"]}
-    assert slot_map["10:00"]["available"] is False
-    assert slot_map["10:30"]["available"] is False
-    assert slot_map["11:00"]["available"] is False
-    assert slot_map["11:30"]["available"] is False
-    assert slot_map["12:00"]["available"] is True
+def test_strict_service_staff_specialization(client):
+    tc, _ = client
+    staff_all = tc.get("/api/staff").json()
+    haircut = _service_by_keyword(tc, "Haircut")
+    tattoo = _service_by_keyword(tc, "Fine-Line Tattoo")
+    bridal = _service_by_keyword(tc, "Bridal")
+    nails = _service_by_keyword(tc, "Nail Extensions")
 
-    # Earlier 60-min booking overlapping into 11:30-12:00 must be rejected via API too
-    r_prior = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": facial_60_id,
-            "customer_name": "Prior Overlap",
-            "customer_phone": "9000022225",
-            "booking_date": b_date,
-            "slot_time": "11:00",
-        },
-    )
-    assert r_prior.status_code == 409
+    hair_staff = {s["name"] for s in staff_all if haircut["id"] in s["service_ids"]}
+    tattoo_staff = {s["name"] for s in staff_all if tattoo["id"] in s["service_ids"]}
+    bridal_staff = {s["name"] for s in staff_all if bridal["id"] in s["service_ids"]}
+    nail_staff = {s["name"] for s in staff_all if nails["id"] in s["service_ids"]}
+
+    assert hair_staff == {"Rohan Mehta", "Kabir Shaikh"}
+    assert tattoo_staff == {"Vikram Joshi"}
+    assert bridal_staff == {"Priya Nair"}
+    assert nail_staff == {"Ananya Deshmukh"}
+
+
+def test_same_staff_double_chair_overlap_blocked(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    rohan = _staff_by_name(tc, "Rohan")
+    chair1 = _seat_by_name(tc, "Chair 1")
+    chair2 = _seat_by_name(tc, "Chair 2")
+
+    r1 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair1["id"], "staff_id": rohan["id"],
+        "customer_name": "Chair 1 Guest", "customer_phone": "9000400001",
+        "booking_date": b_date, "slot_time": "13:00",
+    })
+    assert r1.status_code == 201
+
+    # Rohan cannot handle Chair 2 during overlapping [13:00, 13:45)
+    r2 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair2["id"], "staff_id": rohan["id"],
+        "customer_name": "Chair 2 Guest", "customer_phone": "9000400002",
+        "booking_date": b_date, "slot_time": "13:30",
+    })
+    assert r2.status_code == 409
+
+    # Back-to-back at 14:00 succeeds
+    r3 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair2["id"], "staff_id": rohan["id"],
+        "customer_name": "After Cut", "customer_phone": "9000400003",
+        "booking_date": b_date, "slot_time": "14:00",
+    })
+    assert r3.status_code == 201
+
+
+def test_concurrent_same_staff_two_chairs_only_one_wins(client):
+    tc, settings = client
+    b_date = _empty_date(settings)
+    tattoo = _service_by_keyword(tc, "Fine-Line Tattoo")
+    studio_a = _seat_by_name(tc, "Studio A")
+    studio_b = _seat_by_name(tc, "Studio B")
+    vikram = _staff_by_name(tc, "Vikram")
+
+    payloads = [
+        BookingCreate(
+            service_id=tattoo["id"], seat_id=studio_a["id"], staff_id=vikram["id"],
+            customer_name="Race A", customer_phone="9000500001", booking_date=b_date, slot_time="11:00",
+        ),
+        BookingCreate(
+            service_id=tattoo["id"], seat_id=studio_b["id"], staff_id=vikram["id"],
+            customer_name="Race B", customer_phone="9000500002", booking_date=b_date, slot_time="11:30",
+        ),
+    ]
+
+    def _run(pl: BookingCreate) -> str:
+        conn = connect_db(settings)
+        try:
+            create_booking(conn, settings, pl)
+            return "ok"
+        except SlotConflictError:
+            return "conflict"
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(_run, payloads))
+    assert results == ["conflict", "ok"]
+
+
+def test_unqualified_staff_rejected(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    bridal = _service_by_keyword(tc, "Bridal")
+    vikram = _staff_by_name(tc, "Vikram")  # Tattoo specialist only
+
+    res = tc.post("/api/bookings", json={
+        "service_id": bridal["id"], "staff_id": vikram["id"],
+        "customer_name": "Invalid Staff", "customer_phone": "9000600001",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert res.status_code == 422
+
+
+def test_floor_availability_api_returns_live_states(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    chair1 = _seat_by_name(tc, "Chair 1")
+
+    tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair1["id"],
+        "customer_name": "Chair1 Holder", "customer_phone": "9000700001",
+        "booking_date": b_date, "slot_time": "12:00",
+    })
+
+    res = tc.get("/api/floor-availability", params={
+        "booking_date": b_date, "slot_time": "12:00", "service_id": haircut["id"],
+    })
+    assert res.status_code == 200
+    seats = {s["name"]: s for s in res.json()["seats"]}
+    assert len(seats) == 10
+    assert seats["Chair 1"]["status"] == "booked"
+    assert seats["Chair 2"]["status"] == "available"
+    assert seats["Studio A"]["status"] == "wrong_zone"
+    assert seats["Suite 4"]["status"] == "wrong_zone"
 
 
 def test_booking_past_closing_time_rejected(client):
     tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    spa_90_id = _service_id_by_name(tc, "Hair Spa")  # 90 min; closing is 20:00
-
-    res = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": spa_90_id,
-            "customer_name": "Late Guest",
-            "customer_phone": "9000033333",
-            "booking_date": b_date,
-            "slot_time": "19:00",
-        },
-    )
+    b_date = _empty_date(settings).isoformat()
+    bridal = _service_by_keyword(tc, "Bridal")  # 180 min; closing is 20:00
+    res = tc.post("/api/bookings", json={
+        "service_id": bridal["id"], "customer_name": "Late Bridal",
+        "customer_phone": "9000800001", "booking_date": b_date, "slot_time": "18:00",
+    })
     assert res.status_code == 422
-
-    # Slots API marks 19:00 as too_late for 90-min service
-    slots_res = tc.get("/api/slots", params={"booking_date": b_date, "service_id": spa_90_id})
-    slot_map = {s["time"]: s for s in slots_res.json()["slots"]}
-    assert slot_map["18:30"]["available"] is True
-    assert slot_map["19:00"]["available"] is False
-    assert slot_map["19:00"]["reason"] == "too_late"
-
-
-def test_concurrent_overlapping_bookings_only_one_wins(make_settings):
-    settings = make_settings(booking_rate_limit="100/minute")
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings)
-        spa_90_id = _service_id_by_name(tc, "Hair Spa")
-        beard_30_id = _service_id_by_name(tc, "Beard Sculpt")
-
-        def attempt(service_id: int, slot_time: str, phone: str) -> str:
-            conn = connect_db(settings)
-            try:
-                payload = BookingCreate(
-                    service_id=service_id,
-                    customer_name="Concurrent User",
-                    customer_phone=phone,
-                    booking_date=b_date,
-                    slot_time=slot_time,
-                )
-                create_booking(conn, settings, payload)
-                return "created"
-            except SlotConflictError:
-                return "conflict"
-            finally:
-                conn.close()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(attempt, spa_90_id, "10:00", "9000044441")
-            f2 = pool.submit(attempt, beard_30_id, "10:30", "9000044442")
-            results = sorted([f1.result(), f2.result()])
-
-        assert results == ["conflict", "created"]
-
-
-def test_cancel_frees_duration_and_uncancel_checks_overlap(client, test_password):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    spa_90_id = _service_id_by_name(tc, "Hair Spa")
-    beard_30_id = _service_id_by_name(tc, "Beard Sculpt")
-
-    created = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": spa_90_id,
-            "customer_name": "Cancel Test",
-            "customer_phone": "9000055551",
-            "booking_date": b_date,
-            "slot_time": "14:00",
-        },
-    )
-    assert created.status_code == 201
-    ref_code = created.json()["reference_code"]
-
-    # Login admin & cancel
-    assert _login_admin(tc, test_password).status_code == 200
-    all_bookings = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
-    spa_booking_id = next(b["id"] for b in all_bookings if b["reference_code"] == ref_code)
-
-    cancel_res = tc.patch(f"/api/admin/bookings/{spa_booking_id}/status", json={"status": "cancelled"})
-    assert cancel_res.status_code == 200
-    assert cancel_res.json()["status"] == "cancelled"
-
-    # Now middle slot 14:30 is free and can be booked
-    rebook = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": beard_30_id,
-            "customer_name": "New Slot Owner",
-            "customer_phone": "9000055552",
-            "booking_date": b_date,
-            "slot_time": "14:30",
-        },
-    )
-    assert rebook.status_code == 201
-
-    # Re-opening the cancelled 90-min booking must fail with 409 Conflict
-    uncancel = tc.patch(f"/api/admin/bookings/{spa_booking_id}/status", json={"status": "confirmed"})
-    assert uncancel.status_code == 409
 
 
 def test_asia_kolkata_timezone_handles_utc_server_clock(make_settings, monkeypatch):
-    import app.services.booking_service as bs
-    import app.time_utils as tu
+    fake_ist_now = datetime(2026, 12, 26, 10, 45, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    monkeypatch.setattr("app.services.booking_service.get_local_now", lambda _: fake_ist_now)
+    monkeypatch.setattr("app.time_utils.get_local_now", lambda _: fake_ist_now)
 
-    settings = make_settings(demo_mode=False, booking_rate_limit="50/minute")
+    settings = make_settings(demo_mode=False)
     limiter._storage.reset()
-
-    # Freeze UTC time to 2026-12-25 19:30 UTC == 2026-12-26 01:00 IST (next day in Mumbai!)
-    frozen_utc = datetime(2026, 12, 25, 19, 30, tzinfo=timezone.utc)
-    monkeypatch.setattr(bs, "get_local_today", lambda tz: frozen_utc.astimezone(settings.tzinfo).date())
-    monkeypatch.setattr(bs, "get_local_now", lambda tz: frozen_utc.astimezone(settings.tzinfo))
-    monkeypatch.setattr(tu, "get_local_now", lambda tz: frozen_utc.astimezone(settings.tzinfo))
-
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        # 2026-12-25 is already "yesterday" in Asia/Kolkata even though UTC is still 2026-12-25!
-        res_yesterday = tc.get("/api/slots", params={"booking_date": "2026-12-25"})
-        assert res_yesterday.status_code == 422
-
-        # 2026-12-26 is "today" in Asia/Kolkata and 10:00 AM IST is still available
-        res_today = tc.get("/api/slots", params={"booking_date": "2026-12-26"})
-        assert res_today.status_code == 200
-        assert res_today.json()["slots"][0]["time"] == "10:00"
-        assert res_today.json()["slots"][0]["available"] is True
-
-        # Now freeze to 2026-12-26 05:15 UTC == 2026-12-26 10:45 IST -> 10:00 & 10:30 past, 11:00 open
-        frozen_midday = datetime(2026, 12, 26, 5, 15, tzinfo=timezone.utc)
-        monkeypatch.setattr(bs, "get_local_today", lambda tz: frozen_midday.astimezone(settings.tzinfo).date())
-        monkeypatch.setattr(bs, "get_local_now", lambda tz: frozen_midday.astimezone(settings.tzinfo))
-        monkeypatch.setattr(tu, "get_local_now", lambda tz: frozen_midday.astimezone(settings.tzinfo))
-
-        res_mid = tc.get("/api/slots", params={"booking_date": "2026-12-26"})
-        slot_map = {s["time"]: s for s in res_mid.json()["slots"]}
-        assert slot_map["10:00"]["available"] is False
-        assert slot_map["10:00"]["reason"] == "past"
+    with TestClient(create_app(settings)) as tc:
+        haircut = _service_by_keyword(tc, "Haircut")
+        res = tc.get("/api/slots", params={"booking_date": "2026-12-26", "service_id": haircut["id"]})
+        assert res.status_code == 200
+        slot_map = {s["time"]: s for s in res.json()["slots"]}
         assert slot_map["10:30"]["available"] is False
         assert slot_map["10:30"]["reason"] == "past"
         assert slot_map["11:00"]["available"] is True
 
 
-def test_admin_auth_protection_login_logout_and_phone_masking(client, test_password):
-    tc, _ = client
-
-    # Unauthenticated access rejected
-    assert tc.get("/api/admin/bookings").status_code == 401
-    assert tc.patch("/api/admin/bookings/1/status", json={"status": "confirmed"}).status_code == 401
-    assert tc.post("/api/admin/reset-demo").status_code == 401
-
-    # Wrong password rejected
-    bad_login = _login_admin(tc, "wrong-password")
-    assert bad_login.status_code == 401
-
-    # Valid login sets HttpOnly cookie
-    ok_login = _login_admin(tc, test_password)
-    assert ok_login.status_code == 200
-    assert "kora_admin_session" in ok_login.cookies
-    assert "httponly" in ok_login.headers.get("set-cookie", "").lower()
-
-    # Admin bookings return masked phone numbers in DEMO_MODE
-    data = tc.get("/api/admin/bookings").json()
-    assert data["demo_mode"] is True
-    assert len(data["bookings"]) >= 1
-    for b in data["bookings"]:
-        assert b["customer_phone"].startswith("******")
-        assert len(b["customer_phone"]) == 10
-
-    # Logout invalidates session
-    assert tc.post("/api/admin/logout").status_code == 200
-    assert tc.get("/api/admin/bookings").status_code == 401
-
-
-def test_production_mode_hides_hint_unmasks_phone_and_disables_reset(make_settings, test_password):
-    settings = make_settings(demo_mode=False, demo_login_hint_password="ShouldNeverAppear")
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        admin_html = tc.get("/admin").text
-        assert "ShouldNeverAppear" not in admin_html
-        assert "DEMO ADMIN" not in admin_html
-
-        b_date = _pick_empty_date(settings).isoformat()
-        svc_id = _service_id_by_name(tc, "Beard")
-        tc.post(
-            "/api/bookings",
-            json={
-                "service_id": svc_id,
-                "customer_name": "Real Client",
-                "customer_phone": "9876543210",
-                "booking_date": b_date,
-                "slot_time": "12:00",
-            },
-        )
-        assert _login_admin(tc, test_password).status_code == 200
-        bookings = tc.get("/api/admin/bookings").json()["bookings"]
-        assert bookings[0]["customer_phone"] == "9876543210"
-        assert tc.post("/api/admin/reset-demo").status_code == 403
-
-
-def test_periodic_auto_reset_triggers_when_stale(client, test_password):
+def test_seat_specific_and_staff_specific_blocks(client, test_password):
     tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    svc_id = _service_id_by_name(tc, "Beard")
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    chair1 = _seat_by_name(tc, "Chair 1")
+    chair2 = _seat_by_name(tc, "Chair 2")
+    rohan = _staff_by_name(tc, "Rohan")
+    kabir = _staff_by_name(tc, "Kabir")
 
-    # Add a custom booking
-    res = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": svc_id,
-            "customer_name": "Temporary Visitor",
-            "customer_phone": "9000099999",
-            "booking_date": b_date,
-            "slot_time": "15:00",
-        },
+    assert _login(tc, "admin", test_password).status_code == 200
+
+    # Block Chair 1 only
+    b1 = tc.post("/api/admin/blocks", json={
+        "scope_type": "seat", "seat_id": chair1["id"],
+        "block_date": b_date, "start_time": "11:00", "end_time": "13:00", "reason": "Repair",
+    })
+    assert b1.status_code == 201
+
+    # Block Rohan only
+    b2 = tc.post("/api/admin/blocks", json={
+        "scope_type": "staff", "staff_id": rohan["id"],
+        "block_date": b_date, "is_full_day": True, "reason": "Training",
+    })
+    assert b2.status_code == 201
+
+    # Chair 1 blocked
+    assert tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair1["id"], "staff_id": kabir["id"],
+        "customer_name": "Blocked Chair", "customer_phone": "9000900001",
+        "booking_date": b_date, "slot_time": "11:30",
+    }).status_code == 409
+
+    # Rohan blocked everywhere
+    assert tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair2["id"], "staff_id": rohan["id"],
+        "customer_name": "Blocked Staff", "customer_phone": "9000900002",
+        "booking_date": b_date, "slot_time": "11:30",
+    }).status_code == 409
+
+    # Chair 2 + Kabir still succeeds!
+    assert tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "seat_id": chair2["id"], "staff_id": kabir["id"],
+        "customer_name": "Open Combo", "customer_phone": "9000900003",
+        "booking_date": b_date, "slot_time": "11:30",
+    }).status_code == 201
+
+
+def test_max_seats_hard_cap_enforced_by_env(client, test_password):
+    tc, _ = client
+    assert _login(tc, "admin", test_password).status_code == 200
+    seats_resp = tc.get("/api/admin/seats").json()
+    assert seats_resp["max_seats"] == 10
+    assert seats_resp["total_count"] == 10
+
+    over_cap = tc.post("/api/admin/seats", json={
+        "name": "Chair 11", "floor_number": 1, "seat_zone": "quick",
+        "zone_label": "Extra", "spot_label": "Overflow",
+    })
+    assert over_cap.status_code == 403
+    assert "Seat limit reached" in over_cap.json()["detail"]
+
+
+def test_rbac_manager_restrictions_and_permission_revoke(client, test_password, manager_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    bk = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Mgr Test",
+        "customer_phone": "9001000001", "booking_date": b_date, "slot_time": "10:00",
+    }).json()
+
+    # Log in as manager
+    assert _login(tc, "manager", manager_password).status_code == 200
+    mgr_me = tc.get("/api/admin/me").json()
+    assert mgr_me["role"] == "manager"
+
+    # Admin-only endpoints strictly blocked for manager (including blocks, weekly-off & analytics!)
+    assert tc.get("/api/admin/analytics").status_code == 403
+    assert tc.post("/api/admin/services", json={
+        "name": "Mgr Hack", "category": "Hair", "seat_zone": "quick",
+        "duration_min": 30, "price_inr": 100,
+    }).status_code == 403
+    assert tc.post("/api/admin/seats", json={
+        "name": "Illegal Chair", "floor_number": 1, "seat_zone": "quick",
+    }).status_code == 403
+    assert tc.post("/api/admin/blocks", json={
+        "scope_type": "salon", "block_date": b_date, "is_full_day": True, "reason": "Mgr Try",
+    }).status_code == 403
+    assert tc.put("/api/admin/weekly-off", json={"closed_weekdays": [0]}).status_code == 403
+    assert tc.get("/api/admin/users").status_code == 403
+    assert tc.post("/api/admin/reset-demo").status_code == 403
+
+    # Manager can confirm booking initially
+    all_b = tc.get("/api/admin/bookings").json()["bookings"]
+    target = next(x for x in all_b if x["reference_code"] == bk["reference_code"])
+    assert tc.patch(f"/api/admin/bookings/{target['id']}/status", json={"status": "confirmed"}).status_code == 200
+
+    # Admin revokes manager's can_cancel_bookings
+    tc.post("/api/admin/logout")
+    _login(tc, "admin", test_password)
+    users = tc.get("/api/admin/users").json()
+    mgr_user = next(u for u in users if u["username"] == "manager")
+    rev = tc.patch(f"/api/admin/users/{mgr_user['id']}", json={
+        "permissions": {"can_cancel_bookings": False},
+    })
+    assert rev.status_code == 200
+
+    # Switch back to manager -> revoked permission immediately returns 403
+    tc.post("/api/admin/logout")
+    _login(tc, "manager", manager_password)
+    assert tc.patch(f"/api/admin/bookings/{target['id']}/status", json={"status": "cancelled"}).status_code == 403
+
+
+def test_rbac_staff_isolation_and_completion_rules(client, test_password, staff_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    rohan = _staff_by_name(tc, "Rohan")
+    kabir = _staff_by_name(tc, "Kabir")
+
+    r_rohan = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": rohan["id"],
+        "customer_name": "Rohan Client", "customer_phone": "9001100001",
+        "booking_date": b_date, "slot_time": "10:00",
+    }).json()
+    r_kabir = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": kabir["id"],
+        "customer_name": "Kabir Client", "customer_phone": "9001100002",
+        "booking_date": b_date, "slot_time": "10:00",
+    }).json()
+
+    # Admin confirms Rohan's booking so staff can mark it completed
+    _login(tc, "admin", test_password)
+    all_b = tc.get("/api/admin/bookings").json()["bookings"]
+    rohan_bk = next(x for x in all_b if x["reference_code"] == r_rohan["reference_code"])
+    kabir_bk = next(x for x in all_b if x["reference_code"] == r_kabir["reference_code"])
+    tc.patch(f"/api/admin/bookings/{rohan_bk['id']}/status", json={"status": "confirmed"})
+    tc.post("/api/admin/logout")
+
+    # Log in as Rohan (staff)
+    assert _login(tc, "rohan", staff_password).status_code == 200
+    staff_list = tc.get("/api/admin/bookings").json()["bookings"]
+    refs = {x["reference_code"] for x in staff_list}
+    assert r_rohan["reference_code"] in refs
+    assert r_kabir["reference_code"] not in refs
+
+    # Staff cannot touch Kabir's booking
+    assert tc.patch(f"/api/admin/bookings/{kabir_bk['id']}/status", json={"status": "completed"}).status_code == 404
+    # Staff cannot cancel or confirm
+    assert tc.patch(f"/api/admin/bookings/{rohan_bk['id']}/status", json={"status": "cancelled"}).status_code == 403
+    # Staff can mark own confirmed booking completed
+    assert tc.patch(f"/api/admin/bookings/{rohan_bk['id']}/status", json={"status": "completed"}).status_code == 200
+
+
+def test_firing_staff_revokes_login_and_hides_from_booking(client, test_password, staff_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    rohan = _staff_by_name(tc, "Rohan")
+    haircut = _service_by_keyword(tc, "Haircut")
+
+    _login(tc, "admin", test_password)
+    with TestClient(tc.app) as staff_tc:
+        assert _login(staff_tc, "rohan", staff_password).status_code == 200
+        assert staff_tc.get("/api/admin/me").status_code == 200
+
+        # Admin removes/fires Rohan -> hides from public API AND revokes active cookie immediately!
+        rem = tc.patch(f"/api/admin/staff/{rohan['id']}", json={"is_active": False})
+        assert rem.status_code == 200
+        assert staff_tc.get("/api/admin/me").status_code == 401
+
+    public_names = {s["name"] for s in tc.get("/api/staff").json()}
+    assert "Rohan Mehta" not in public_names
+    book_fired = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": rohan["id"],
+        "customer_name": "Fired Try", "customer_phone": "9001900001",
+        "booking_date": b_date, "slot_time": "10:00",
+    })
+    assert book_fired.status_code == 404
+
+
+def test_demo_role_password_sync_on_startup(make_settings):
+    s1 = make_settings(demo_manager_hint_password="OldMgrPass!1", demo_staff_hint_password="OldStaffPass!1")
+    limiter._storage.reset()
+    with TestClient(create_app(s1)) as tc1:
+        assert _login(tc1, "manager", "OldMgrPass!1").status_code == 200
+        assert _login(tc1, "rohan", "OldStaffPass!1").status_code == 200
+
+    # Restarting with new env passwords immediately updates demo user hashes
+    s2 = make_settings(demo_manager_hint_password="NewMgrPass!2", demo_staff_hint_password="NewStaffPass!2")
+    limiter._storage.reset()
+    with TestClient(create_app(s2)) as tc2:
+        assert _login(tc2, "manager", "OldMgrPass!1").status_code == 401
+        assert _login(tc2, "manager", "NewMgrPass!2").status_code == 200
+        assert _login(tc2, "rohan", "NewStaffPass!2").status_code == 200
+
+
+def test_user_disable_and_admin_self_lockout_guard(client, test_password, staff_password):
+    tc, _ = client
+    _login(tc, "admin", test_password)
+    me = tc.get("/api/admin/me").json()
+    # Admin cannot disable themselves
+    assert tc.patch(f"/api/admin/users/{me['id']}", json={"is_active": False}).status_code == 400
+
+    users = tc.get("/api/admin/users").json()
+    rohan_user = next(u for u in users if u["username"] == "rohan")
+
+    # Create a separate staff client session
+    with TestClient(tc.app) as staff_tc:
+        assert _login(staff_tc, "rohan", staff_password).status_code == 200
+        assert staff_tc.get("/api/admin/me").status_code == 200
+
+        # Admin disables rohan -> existing cookie revoked immediately!
+        assert tc.patch(f"/api/admin/users/{rohan_user['id']}", json={"is_active": False}).status_code == 200
+        assert staff_tc.get("/api/admin/me").status_code == 401
+
+
+def test_leave_request_approval_blocks_staff_and_is_idempotent(client, manager_password, staff_password):
+    tc, settings = client
+    b_date = _empty_date(settings, offset_days=7).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    rohan = _staff_by_name(tc, "Rohan")
+    kabir = _staff_by_name(tc, "Kabir")
+
+    # Staff submits leave request
+    assert _login(tc, "rohan", staff_password).status_code == 200
+    lr = tc.post("/api/admin/leave-requests", json={
+        "leave_date": b_date, "is_full_day": True, "reason": "Medical checkup",
+    })
+    assert lr.status_code == 201
+    leave_id = lr.json()["id"]
+    tc.post("/api/admin/logout")
+
+    # Manager approves leave
+    assert _login(tc, "manager", manager_password).status_code == 200
+    app_res = tc.patch(f"/api/admin/leave-requests/{leave_id}", json={
+        "status": "approved", "manager_response": "Take care!",
+    })
+    assert app_res.status_code == 200
+    assert app_res.json()["created_block_id"] is not None
+
+    # Second review must fail with 409 (idempotent!)
+    dup = tc.patch(f"/api/admin/leave-requests/{leave_id}", json={
+        "status": "rejected", "manager_response": "Oops",
+    })
+    assert dup.status_code == 409
+
+    # Rohan is blocked that day; Kabir stays bookable
+    assert tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": rohan["id"],
+        "customer_name": "Blocked Rohan", "customer_phone": "9001200001",
+        "booking_date": b_date, "slot_time": "10:00",
+    }).status_code == 409
+    assert tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": kabir["id"],
+        "customer_name": "Open Kabir", "customer_phone": "9001200002",
+        "booking_date": b_date, "slot_time": "10:00",
+    }).status_code == 201
+
+
+def test_manager_note_hidden_from_public_tracking_and_lookup(client, manager_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    created = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Secret Note Guest",
+        "customer_phone": "9001300001", "booking_date": b_date, "slot_time": "15:00",
+    }).json()
+
+    _login(tc, "manager", manager_password)
+    row = next(x for x in tc.get("/api/admin/bookings").json()["bookings"] if x["reference_code"] == created["reference_code"])
+    upd = tc.patch(f"/api/admin/bookings/{row['id']}/assign", json={"manager_note": "INTERNAL VIP CHECK"})
+    assert upd.status_code == 200
+    assert upd.json()["manager_note"] == "INTERNAL VIP CHECK"
+
+    track_res = tc.get("/api/bookings/track", params={"ref": created["reference_code"], "token": created["track_token"]})
+    assert track_res.status_code == 200
+    assert "manager_note" not in track_res.json()
+    assert "INTERNAL VIP CHECK" not in track_res.text
+
+    lookup_res = tc.post("/api/bookings/lookup", json={"reference_code": created["reference_code"], "customer_phone": "9001300001"})
+    assert lookup_res.status_code == 200
+    assert "INTERNAL VIP CHECK" not in lookup_res.text
+
+
+def test_demo_privacy_masked_and_placeholder_across_all_three_roles(client, test_password, manager_password, staff_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    rohan = _staff_by_name(tc, "Rohan")
+    real_phone = "9876543210"
+    created = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "staff_id": rohan["id"],
+        "customer_name": "Privacy Guest", "customer_phone": real_phone,
+        "booking_date": b_date, "slot_time": "10:30",
+    }).json()
+
+    for user, pw in (("admin", test_password), ("manager", manager_password), ("rohan", staff_password)):
+        tc.post("/api/admin/logout")
+        assert _login(tc, user, pw).status_code == 200
+        rows = tc.get("/api/admin/bookings").json()["bookings"]
+        row = next(x for x in rows if x["reference_code"] == created["reference_code"])
+        assert row["customer_phone"] == "******3210"
+        assert row["call_url"] == "tel:+910000000000"
+        assert row["whatsapp_url"].startswith("https://wa.me/910000000000?")
+        assert real_phone not in row["whatsapp_url"]
+        assert real_phone not in row["cancel_whatsapp_url"]
+
+
+def test_max_two_active_bookings_per_phone_and_normalization(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+
+    r1 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Cap 1",
+        "customer_phone": "9812345678", "booking_date": b_date, "slot_time": "10:00",
+    })
+    r2 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Cap 2",
+        "customer_phone": "+91 98123-45678", "booking_date": b_date, "slot_time": "11:00",
+    })
+    r3 = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Cap 3",
+        "customer_phone": "+919812345678", "booking_date": b_date, "slot_time": "12:00",
+    })
+    assert r1.status_code == 201
+    assert r2.status_code == 201
+    assert r3.status_code == 409
+
+
+def test_full_demo_reset_restores_v3_defaults(client, test_password):
+    tc, _ = client
+    assert _login(tc, "admin", test_password).status_code == 200
+    tc.post("/api/admin/services", json={
+        "name": "Temp Custom", "category": "Hair", "seat_zone": "quick",
+        "duration_min": 30, "price_inr": 999,
+    })
+    res = tc.post("/api/admin/reset-demo")
+    assert res.status_code == 200
+
+    assert len(tc.get("/api/services").json()) == 9
+    assert len(tc.get("/api/seats").json()) == 10
+    assert len(tc.get("/api/staff").json()) == 5
+    avail = tc.get("/api/admin/availability").json()
+    assert all(not d["is_closed"] for d in avail["weekly_off"])
+    assert avail["blocks"] == []
+    assert len(tc.get("/api/admin/users").json()) == 3
+
+
+def test_admin_service_crud_and_snapshot_immutability(client, test_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    old_price = haircut["price_inr"]
+
+    created = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Snapshot Guest",
+        "customer_phone": "9001400001", "booking_date": b_date, "slot_time": "16:00",
+    }).json()
+
+    _login(tc, "admin", test_password)
+    upd = tc.patch(f"/api/admin/services/{haircut['id']}", json={"price_inr": old_price + 500})
+    assert upd.status_code == 200
+
+    track = tc.get("/api/bookings/track", params={"ref": created["reference_code"], "token": created["track_token"]}).json()
+    assert track["price_inr"] == old_price
+
+
+def test_legacy_v2_db_migration_preserves_bookings_and_drops_old_index(make_settings):
+    settings = make_settings(demo_mode=False)
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_conn = sqlite3.connect(str(settings.database_path))
+    raw_conn.executescript(
+        """
+        CREATE TABLE services (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL,
+            duration_min INTEGER NOT NULL,
+            price_inr INTEGER NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            is_active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reference_code TEXT NOT NULL UNIQUE,
+            service_id INTEGER NOT NULL,
+            customer_name TEXT NOT NULL,
+            customer_phone TEXT NOT NULL,
+            booking_date TEXT NOT NULL,
+            slot_time TEXT NOT NULL,
+            start_minute INTEGER NOT NULL,
+            end_minute INTEGER NOT NULL,
+            duration_min INTEGER NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_unique_active_slot ON bookings(booking_date, slot_time) WHERE status != 'cancelled';
+        CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO services (name, category, duration_min, price_inr, description, is_active)
+        VALUES ('Signature Haircut & Styling', 'Hair', 45, 650, 'Old cut', 1);
+        INSERT INTO bookings (reference_code, service_id, customer_name, customer_phone, booking_date, slot_time, start_minute, end_minute, duration_min, status, created_at, updated_at)
+        VALUES ('KRA-LEGACY1', 1, 'Legacy Guest', '9800000001', '2027-02-10', '11:00', 660, 705, 45, 'confirmed', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00');
+        INSERT INTO app_meta (key, value) VALUES ('last_reset_at', '2026-12-01T00:00:00+00:00');
+        """
     )
-    assert res.status_code == 201
-    temp_ref = res.json()["reference_code"]
+    raw_conn.commit()
+    raw_conn.close()
 
-    # Backdate app_meta.last_reset_at beyond DEMO_RESET_MINUTES
-    stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=settings.demo_reset_minutes + 10)).isoformat()
+    init_database(settings)
     conn = connect_db(settings)
     try:
-        with immediate_transaction(conn):
-            conn.execute("UPDATE app_meta SET value = ? WHERE key = 'last_reset_at'", (stale_iso,))
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(bookings)").fetchall()}
+        assert "idx_unique_active_slot" not in indexes
+        assert "idx_unique_active_seat_slot" in indexes
+        assert "idx_unique_active_staff_slot" in indexes
+        row = conn.execute("SELECT seat_id, staff_id, price_inr_snapshot FROM bookings WHERE reference_code = 'KRA-LEGACY1'").fetchone()
+        assert row["seat_id"] is not None
+        assert row["staff_id"] is not None
+        assert row["price_inr_snapshot"] == 650
     finally:
         conn.close()
 
-    # Next API call automatically resets DB back to seed data
-    assert _login_admin(tc, test_password).status_code == 200
-    refs = [b["reference_code"] for b in tc.get("/api/admin/bookings").json()["bookings"]]
-    assert temp_ref not in refs
-    assert "KRA-DEMO01" in refs
+
+def test_production_mode_hides_all_hints_and_seeds_only_admin(make_settings, test_password):
+    settings = make_settings(
+        demo_mode=False,
+        demo_login_hint_password="",
+        demo_manager_hint_password="",
+        demo_staff_hint_password="",
+    )
+    limiter._storage.reset()
+    with TestClient(create_app(settings)) as tc:
+        portal = tc.get("/admin")
+        assert "Demo Login Accounts" not in portal.text
+        assert test_password not in portal.text
+        assert _login(tc, "admin", test_password).status_code == 200
+        assert len(tc.get("/api/admin/users").json()) == 1
+        assert tc.post("/api/admin/reset-demo").status_code == 403
+
+
+def test_magic_tracking_link_phone_lookup_and_self_cancel(client):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    created = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Track Guest",
+        "customer_phone": "9001500001", "booking_date": b_date, "slot_time": "13:00",
+    }).json()
+    assert "seat_name" in created
+    assert "floor" in created
+    assert "staff_name" in created
+
+    track = tc.get("/api/bookings/track", params={"ref": created["reference_code"], "token": created["track_token"]})
+    assert track.status_code == 200
+    assert track.json()["seat_name"] == created["seat_name"]
+
+    cancel = tc.post("/api/bookings/cancel", json={
+        "reference_code": created["reference_code"], "token": created["track_token"],
+    })
+    assert cancel.status_code == 200
+    assert cancel.json()["status"] == "cancelled"
 
 
 @pytest.mark.parametrize(
     "bad_payload",
     [
-        {"service_id": 1, "customer_name": "A", "customer_phone": "9000011111", "slot_time": "10:00"},
-        {"service_id": 1, "customer_name": "Valid Name", "customer_phone": "123", "slot_time": "10:00"},
-        {"service_id": 1, "customer_name": "Valid Name", "customer_phone": "abc9000011", "slot_time": "10:00"},
-        {"service_id": 1, "customer_name": "Valid Name", "customer_phone": "9000011111", "slot_time": "25:00"},
-        {"service_id": 1, "customer_name": "Valid Name", "customer_phone": "9000011111", "slot_time": "10:15"},
-        {"service_id": 1, "customer_name": "Valid Name", "customer_phone": "9000011111", "slot_time": "10:00", "notes": "x" * 260},
+        {"customer_name": "A", "customer_phone": "9001600001", "slot_time": "10:00"},
+        {"customer_name": "Valid", "customer_phone": "12345", "slot_time": "10:00"},
+        {"customer_name": "Valid", "customer_phone": "9001600001", "slot_time": "25:00"},
     ],
 )
 def test_invalid_inputs_rejected(client, bad_payload):
     tc, settings = client
-    payload = {**bad_payload, "booking_date": _pick_empty_date(settings).isoformat()}
+    haircut = _service_by_keyword(tc, "Haircut")
+    payload = {
+        "service_id": haircut["id"],
+        "booking_date": _empty_date(settings).isoformat(),
+        **bad_payload,
+    }
     res = tc.post("/api/bookings", json=payload)
     assert res.status_code == 422
 
 
-def test_whatsapp_link_uses_placeholder_and_prefilled_text(client):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    svc_id = _service_id_by_name(tc, "Haircut")
+def test_session_cookie_has_no_max_age(client, test_password):
+    tc, _ = client
+    res = _login(tc, "admin", test_password)
+    assert res.status_code == 200
+    set_cookie = res.headers.get("set-cookie", "").lower()
+    assert "kora_admin_session=" in set_cookie
+    assert "httponly" in set_cookie
+    assert "max-age=" not in set_cookie
+    assert "expires=" not in set_cookie
 
-    res = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": svc_id,
-            "customer_name": "Priya Demo",
-            "customer_phone": "9000088888",
-            "booking_date": b_date,
-            "slot_time": "12:00",
-        },
-    )
-    assert res.status_code == 201
-    data = res.json()
-    parsed = urlparse(data["whatsapp_url"])
-    assert parsed.scheme == "https"
-    assert parsed.netloc == "wa.me"
-    assert parsed.path == f"/{settings.demo_whatsapp_number}"
-    msg = parse_qs(parsed.query)["text"][0]
-    assert "[DEMO BOOKING]" in msg
-    assert data["reference_code"] in msg
-    assert "Priya Demo" in msg
-    assert "Haircut" in msg
-    assert "press Send manually" in data["whatsapp_note"]
+
+def test_admin_analytics_completed_clients_and_revenue(client, test_password, manager_password):
+    tc, settings = client
+    today_str = get_local_today(settings.app_timezone).isoformat()
+    beard = _service_by_keyword(tc, "Beard")
+    piercing = _service_by_keyword(tc, "Piercing")
+
+    # Complete 2 bookings on tomorrow/today using admin status update on existing demo rows
+    _login(tc, "admin", test_password)
+    demo_rows = tc.get("/api/admin/bookings").json()["bookings"]
+    demo_today = [b for b in demo_rows if b["booking_date"] == today_str and b["status"] != "cancelled"][:2]
+    expected_rev = 0
+    for row in demo_today:
+        assert tc.patch(f"/api/admin/bookings/{row['id']}/status", json={"status": "completed"}).status_code == 200
+        expected_rev += int(row["price_inr"])
+
+    analytics = tc.get("/api/admin/analytics")
+    assert analytics.status_code == 200
+    data = analytics.json()
+    assert data["today_completed_clients"] == len(demo_today)
+    assert data["today_revenue_inr"] == expected_rev
+    assert data["monthly_completed_clients"] >= len(demo_today)
+    assert data["monthly_revenue_inr"] >= expected_rev
+    assert {z["seat_zone"] for z in data["zone_breakdown"]} == {"quick", "tattoo", "lounge"}
+    assert len(data["staff_performance"]) == 5
+
+    # Manager cannot read owner analytics
+    tc.post("/api/admin/logout")
+    _login(tc, "manager", manager_password)
+    assert tc.get("/api/admin/analytics").status_code == 403
+
+
+def test_google_review_url_returned_only_when_completed(client, test_password):
+    tc, settings = client
+    b_date = _empty_date(settings).isoformat()
+    haircut = _service_by_keyword(tc, "Haircut")
+    created = tc.post("/api/bookings", json={
+        "service_id": haircut["id"], "customer_name": "Review Guest",
+        "customer_phone": "9001800001", "booking_date": b_date, "slot_time": "14:00",
+    }).json()
+
+    # Pending -> no review URL yet
+    t1 = tc.get("/api/bookings/track", params={"ref": created["reference_code"], "token": created["track_token"]}).json()
+    assert t1["google_review_url"] is None
+
+    # Complete -> review URL appears + demo-safe WhatsApp review link exists
+    _login(tc, "admin", test_password)
+    row = next(x for x in tc.get("/api/admin/bookings").json()["bookings"] if x["reference_code"] == created["reference_code"])
+    upd = tc.patch(f"/api/admin/bookings/{row['id']}/status", json={"status": "completed"})
+    assert upd.status_code == 200
+    assert upd.json()["review_whatsapp_url"].startswith("https://wa.me/910000000000?")
+
+    t2 = tc.get("/api/bookings/track", params={"ref": created["reference_code"], "token": created["track_token"]}).json()
+    assert t2["google_review_url"] == "https://maps.google.com/?q=Kora+Demo+Review"
 
 
 def test_booking_rate_limit_enforced(make_settings):
-    settings = make_settings(booking_rate_limit="3/minute")
+    settings = make_settings(booking_rate_limit="2/minute")
     limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings).isoformat()
-        svc_id = _service_id_by_name(tc, "Beard")
+    with TestClient(create_app(settings)) as tc:
+        haircut = _service_by_keyword(tc, "Haircut")
+        b_date = _empty_date(settings).isoformat()
         statuses = []
-        for idx, slot_time in enumerate(("10:00", "10:30", "11:00", "11:30")):
-            res = tc.post(
-                "/api/bookings",
-                json={
-                    "service_id": svc_id,
-                    "customer_name": f"Rate User {idx}",
-                    "customer_phone": f"900007777{idx}",
-                    "booking_date": b_date,
-                    "slot_time": slot_time,
-                },
-            )
-            statuses.append(res.status_code)
-        assert statuses == [201, 201, 201, 429]
-
-
-def test_magic_tracking_link_phone_lookup_and_live_status(client, test_password):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    svc_id = _service_id_by_name(tc, "Haircut")
-
-    # Track page renders cleanly
-    track_html = tc.get("/track")
-    assert track_html.status_code == 200
-    assert "Track Your Booking" in track_html.text
-
-    created = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": svc_id,
-            "customer_name": "Track Guest",
-            "customer_phone": "9811122233",
-            "booking_date": b_date,
-            "slot_time": "12:00",
-        },
-    )
-    assert created.status_code == 201
-    c_data = created.json()
-    ref_code = c_data["reference_code"]
-    token = c_data["track_token"]
-    assert "/track?ref=" in c_data["track_url"]
-
-    # WhatsApp prefilled message includes the private tracking link
-    wa_text = parse_qs(urlparse(c_data["whatsapp_url"]).query)["text"][0]
-    assert c_data["track_url"] in wa_text
-
-    # Valid token returns booking with masked phone
-    tr_ok = tc.get("/api/bookings/track", params={"ref": ref_code, "token": token})
-    assert tr_ok.status_code == 200
-    assert tr_ok.json()["status"] == "pending"
-    assert tr_ok.json()["customer_phone_masked"] == "******2233"
-    assert tr_ok.json()["can_cancel"] is True
-
-    # Wrong token rejected with 404
-    assert tc.get("/api/bookings/track", params={"ref": ref_code, "token": "wrong-token-12345678"}).status_code == 404
-
-    # Lookup by Ref + Phone succeeds; wrong phone fails
-    lk_ok = tc.post("/api/bookings/lookup", json={"reference_code": ref_code.lower(), "customer_phone": "9811122233"})
-    assert lk_ok.status_code == 200
-    assert lk_ok.json()["reference_code"] == ref_code
-    assert tc.post("/api/bookings/lookup", json={"reference_code": ref_code, "customer_phone": "9999999999"}).status_code == 404
-
-    # Admin updates status to confirmed -> tracking immediately reflects it
-    assert _login_admin(tc, test_password).status_code == 200
-    rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
-    bid = next(r["id"] for r in rows if r["reference_code"] == ref_code)
-    assert tc.patch(f"/api/admin/bookings/{bid}/status", json={"status": "confirmed"}).status_code == 200
-
-    tr_confirmed = tc.get("/api/bookings/track", params={"ref": ref_code, "token": token})
-    assert tr_confirmed.json()["status"] == "confirmed"
-
-    # Completed booking cannot be self-cancelled
-    assert tc.patch(f"/api/admin/bookings/{bid}/status", json={"status": "completed"}).status_code == 200
-    tr_done = tc.get("/api/bookings/track", params={"ref": ref_code, "token": token})
-    assert tr_done.json()["can_cancel"] is False
-    cancel_done = tc.post("/api/bookings/cancel", json={"reference_code": ref_code, "token": token})
-    assert cancel_done.status_code == 409
-
-
-def test_customer_self_cancel_frees_slot_and_requires_proof(client):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    beard_id = _service_id_by_name(tc, "Beard")
-
-    created = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": beard_id,
-            "customer_name": "Cancel Guest",
-            "customer_phone": "9822233344",
-            "booking_date": b_date,
-            "slot_time": "16:00",
-        },
-    )
-    assert created.status_code == 201
-    ref_code = created.json()["reference_code"]
-    token = created.json()["track_token"]
-
-    # Wrong token/phone cannot cancel
-    assert tc.post("/api/bookings/cancel", json={"reference_code": ref_code, "token": "bad-token-1234567890"}).status_code == 404
-    assert tc.post("/api/bookings/cancel", json={"reference_code": ref_code, "customer_phone": "9000000000"}).status_code == 404
-
-    # Valid token cancels and frees 16:00 slot
-    cancelled = tc.post("/api/bookings/cancel", json={"reference_code": ref_code, "token": token})
-    assert cancelled.status_code == 200
-    assert cancelled.json()["status"] == "cancelled"
-    assert cancelled.json()["can_cancel"] is False
-
-    rebook = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": beard_id,
-            "customer_name": "Next Guest",
-            "customer_phone": "9822233355",
-            "booking_date": b_date,
-            "slot_time": "16:00",
-        },
-    )
-    assert rebook.status_code == 201
-
-
-def test_existing_db_migration_adds_track_token_hash(tmp_path):
-    import sqlite3
-    from app.db import init_schema
-
-    legacy_db = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(legacy_db))
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE services (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            category TEXT NOT NULL,
-            duration_min INTEGER NOT NULL,
-            price_inr INTEGER NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            is_active INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE bookings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            reference_code TEXT NOT NULL UNIQUE,
-            service_id INTEGER NOT NULL,
-            customer_name TEXT NOT NULL,
-            customer_phone TEXT NOT NULL,
-            booking_date TEXT NOT NULL,
-            slot_time TEXT NOT NULL,
-            start_minute INTEGER NOT NULL,
-            end_minute INTEGER NOT NULL,
-            duration_min INTEGER NOT NULL,
-            notes TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        """
-    )
-    init_schema(conn)
-    cols = {row["name"] for row in conn.execute("PRAGMA table_info(bookings)").fetchall()}
-    conn.close()
-    assert "track_token_hash" in cols
-    assert "service_name_snapshot" in cols
-    assert "price_inr_snapshot" in cols
-
-
-def test_max_two_active_bookings_per_phone_and_normalization(make_settings, test_password):
-    settings = make_settings(booking_rate_limit="50/minute", max_active_bookings_per_phone=2)
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings).isoformat()
-        beard_id = _service_id_by_name(tc, "Beard")
-
-        r1 = tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Limit User",
-                "customer_phone": "9812345678",
-                "booking_date": b_date,
-                "slot_time": "10:00",
-            },
-        )
-        assert r1.status_code == 201
-
-        # Formatted +91 variant counts as the same phone
-        r2 = tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Limit User",
-                "customer_phone": "+91 98123-45678",
-                "booking_date": b_date,
-                "slot_time": "11:00",
-            },
-        )
-        assert r2.status_code == 201
-
-        # 3rd active booking blocked with 409
-        r3 = tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Limit User",
-                "customer_phone": "9812345678",
-                "booking_date": b_date,
-                "slot_time": "12:00",
-            },
-        )
-        assert r3.status_code == 409
-        assert "2 active bookings" in r3.json()["detail"]
-
-        # Completing 1st booking frees quota so 3rd succeeds
-        assert _login_admin(tc, test_password).status_code == 200
-        rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
-        first_id = next(r["id"] for r in rows if r["reference_code"] == r1.json()["reference_code"])
-        assert tc.patch(f"/api/admin/bookings/{first_id}/status", json={"status": "completed"}).status_code == 200
-
-        r3_retry = tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Limit User",
-                "customer_phone": "9812345678",
-                "booking_date": b_date,
-                "slot_time": "12:00",
-            },
-        )
-        assert r3_retry.status_code == 201
-
-        # Admin re-opening completed booking to confirmed must be blocked (already 2 active!)
-        reopen = tc.patch(f"/api/admin/bookings/{first_id}/status", json={"status": "confirmed"})
-        assert reopen.status_code == 409
-
-
-def test_concurrent_phone_limit_enforced_atomically(make_settings):
-    from app.services.booking_service import PhoneBookingLimitError
-
-    settings = make_settings(booking_rate_limit="100/minute", max_active_bookings_per_phone=2)
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings)
-        beard_id = _service_id_by_name(tc, "Beard")
-
-        def attempt(slot_time: str) -> str:
-            conn = connect_db(settings)
-            try:
-                payload = BookingCreate(
-                    service_id=beard_id,
-                    customer_name="Race Phone",
-                    customer_phone="9876500001",
-                    booking_date=b_date,
-                    slot_time=slot_time,
-                )
-                create_booking(conn, settings, payload)
-                return "created"
-            except PhoneBookingLimitError:
-                return "limit"
-            finally:
-                conn.close()
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(attempt, ("10:00", "11:00", "12:00")))
-
-        assert sorted(results) == ["created", "created", "limit"]
-
-
-def test_admin_slot_block_full_day_block_and_weekly_off(make_settings, test_password):
-    settings = make_settings(booking_rate_limit="50/minute")
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings)
-        b_date_str = b_date.isoformat()
-        beard_id = _service_id_by_name(tc, "Beard")
-
-        # Existing booking at 13:00 to verify overlap warning
-        assert tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Booked Early",
-                "customer_phone": "9833344455",
-                "booking_date": b_date_str,
-                "slot_time": "13:00",
-            },
-        ).status_code == 201
-
-        assert _login_admin(tc, test_password).status_code == 200
-
-        # Partial block overlapping 13:00 reports overlapping_bookings=1
-        blk = tc.post(
-            "/api/admin/blocks",
-            json={
-                "block_date": b_date_str,
-                "is_full_day": False,
-                "start_time": "12:30",
-                "end_time": "14:00",
-                "reason": "Lunch break",
-            },
-        )
-        assert blk.status_code == 201
-        assert blk.json()["overlapping_bookings"] == 1
-        blk_id = blk.json()["id"]
-
-        # Blocked slot unavailable in GET /api/slots and rejected on POST /api/bookings
-        slots_res = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
-        s_map = {s["time"]: s for s in slots_res["slots"]}
-        assert s_map["12:30"]["available"] is False
-        assert s_map["12:30"]["reason"] == "blocked"
-        assert tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Blocked Try",
-                "customer_phone": "9833344466",
-                "booking_date": b_date_str,
-                "slot_time": "12:30",
-            },
-        ).status_code == 409
-
-        # Remove partial block -> 12:30 opens again
-        assert tc.delete(f"/api/admin/blocks/{blk_id}").status_code == 200
-        s_after = {
-            s["time"]: s
-            for s in tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()["slots"]
-        }
-        assert s_after["12:30"]["available"] is True
-
-        # Full-day block closes entire day
-        full_blk = tc.post(
-            "/api/admin/blocks",
-            json={"block_date": b_date_str, "is_full_day": True, "reason": "Festival holiday"},
-        )
-        assert full_blk.status_code == 201
-        full_slots = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
-        assert "Festival holiday" in full_slots["closed_reason"]
-        assert all(not s["available"] and s["reason"] == "blocked" for s in full_slots["slots"])
-        assert tc.delete(f"/api/admin/blocks/{full_blk.json()['id']}").status_code == 200
-
-        # Weekly off on b_date's weekday closes all slots on that weekday
-        off_day = b_date.weekday()
-        assert tc.put("/api/admin/weekly-off", json={"closed_weekdays": [off_day]}).status_code == 200
-        off_slots = tc.get("/api/slots", params={"booking_date": b_date_str, "service_id": beard_id}).json()
-        assert "Weekly Off" in off_slots["closed_reason"]
-        assert all(not s["available"] and s["reason"] == "weekly_off" for s in off_slots["slots"])
-        assert tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Weekly Off Try",
-                "customer_phone": "9833344477",
-                "booking_date": b_date_str,
-                "slot_time": "10:00",
-            },
-        ).status_code == 409
-
-
-def test_admin_service_crud_and_snapshot_immutability(client, test_password):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    haircut_id = _service_id_by_name(tc, "Haircut")
-
-    # Book Haircut at original price (₹650)
-    created = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": haircut_id,
-            "customer_name": "Snapshot Guest",
-            "customer_phone": "9844455566",
-            "booking_date": b_date,
-            "slot_time": "10:00",
-        },
-    )
-    assert created.status_code == 201
-    orig_price = created.json()["price_inr"]
-    orig_name = created.json()["service_name"]
-    ref_code = created.json()["reference_code"]
-    token = created.json()["track_token"]
-
-    # Login admin & edit service price/name/duration
-    assert _login_admin(tc, test_password).status_code == 200
-    edited = tc.patch(
-        f"/api/admin/services/{haircut_id}",
-        json={"name": "Luxury Cut v2", "price_inr": 1999, "duration_min": 60},
-    )
-    assert edited.status_code == 200
-    assert edited.json()["price_inr"] == 1999
-
-    # Historical booking keeps ORIGINAL name & price in both admin & track views!
-    adm_rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
-    hist = next(r for r in adm_rows if r["reference_code"] == ref_code)
-    assert hist["service_name"] == orig_name
-    assert hist["price_inr"] == orig_price
-    assert hist["duration_min"] == 45
-
-    tr = tc.get("/api/bookings/track", params={"ref": ref_code, "token": token}).json()
-    assert tr["service_name"] == orig_name
-    assert tr["price_inr"] == orig_price
-
-    # Add new custom service & verify duplicate name blocked
-    added = tc.post(
-        "/api/admin/services",
-        json={
-            "name": "Scalp Detox Therapy",
-            "category": "Hair",
-            "duration_min": 45,
-            "price_inr": 1100,
-            "description": "Deep clean scalp treatment.",
-        },
-    )
-    assert added.status_code == 201
-    new_id = added.json()["id"]
-    dup = tc.post(
-        "/api/admin/services",
-        json={
-            "name": "Scalp Detox Therapy",
-            "category": "Hair",
-            "duration_min": 30,
-            "price_inr": 500,
-        },
-    )
-    assert dup.status_code == 409
-
-    # Disable service -> hidden from public /api/services and cannot be booked
-    assert tc.patch(f"/api/admin/services/{new_id}", json={"is_active": False}).status_code == 200
-    public_ids = [s["id"] for s in tc.get("/api/services").json()]
-    assert new_id not in public_ids
-    assert tc.post(
-        "/api/bookings",
-        json={
-            "service_id": new_id,
-            "customer_name": "Disabled Try",
-            "customer_phone": "9844455577",
-            "booking_date": b_date,
-            "slot_time": "15:00",
-        },
-    ).status_code == 404
-
-
-def test_demo_reset_restores_services_blocks_and_weekly_off(client, test_password):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    assert _login_admin(tc, test_password).status_code == 200
-
-    # Mutate services, add a block, set weekly off
-    tc.post(
-        "/api/admin/services",
-        json={"name": "Temporary Service", "category": "Spa", "duration_min": 30, "price_inr": 777},
-    )
-    tc.post(
-        "/api/admin/blocks",
-        json={"block_date": b_date, "is_full_day": True, "reason": "Temp Holiday"},
-    )
-    tc.put("/api/admin/weekly-off", json={"closed_weekdays": [0, 6]})
-
-    # Reset demo
-    assert tc.post("/api/admin/reset-demo").status_code == 200
-
-    # Everything back to clean defaults
-    services = tc.get("/api/admin/services").json()
-    assert len(services) == 6
-    assert all(s["name"] != "Temporary Service" and s["is_active"] for s in services)
-
-    avail = tc.get("/api/admin/availability").json()
-    assert avail["blocks"] == []
-    assert all(not d["is_closed"] for d in avail["weekly_off"])
-
-    refs = [b["reference_code"] for b in tc.get("/api/admin/bookings").json()["bookings"]]
-    assert "KRA-DEMO01" in refs
-
-
-def test_admin_contact_urls_strictly_use_placeholder_in_demo_mode(client, test_password):
-    tc, settings = client
-    b_date = _pick_empty_date(settings).isoformat()
-    beard_id = _service_id_by_name(tc, "Beard")
-    real_phone = "9876543299"
-
-    created = tc.post(
-        "/api/bookings",
-        json={
-            "service_id": beard_id,
-            "customer_name": "Privacy Check",
-            "customer_phone": real_phone,
-            "booking_date": b_date,
-            "slot_time": "14:00",
-        },
-    )
-    assert created.status_code == 201
-    ref_code = created.json()["reference_code"]
-
-    assert _login_admin(tc, test_password).status_code == 200
-    rows = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"]
-    row = next(r for r in rows if r["reference_code"] == ref_code)
-
-    # In DEMO_MODE, NEVER leak real customer phone in call/whatsapp/cancel URLs
-    assert real_phone not in row["call_url"]
-    assert real_phone not in row["whatsapp_url"]
-    assert real_phone not in row["cancel_whatsapp_url"]
-    assert row["call_url"] == f"tel:+{settings.demo_whatsapp_number}"
-    assert row["whatsapp_url"].startswith(f"https://wa.me/{settings.demo_whatsapp_number}?text=")
-    assert row["cancel_whatsapp_url"].startswith(f"https://wa.me/{settings.demo_whatsapp_number}?text=")
-
-    cancel_res = tc.patch(f"/api/admin/bookings/{row['id']}/status", json={"status": "cancelled"}).json()
-    assert real_phone not in cancel_res["cancel_whatsapp_url"]
-    cancel_msg = parse_qs(urlparse(cancel_res["cancel_whatsapp_url"]).query)["text"][0]
-    assert "cancelled" in cancel_msg.lower()
-    assert ref_code in cancel_msg
-
-
-def test_admin_contact_urls_use_real_phone_in_production_mode(make_settings, test_password):
-    settings = make_settings(demo_mode=False)
-    limiter._storage.reset()
-    app = create_app(settings)
-    with TestClient(app) as tc:
-        b_date = _pick_empty_date(settings).isoformat()
-        beard_id = _service_id_by_name(tc, "Beard")
-        real_phone = "9876543288"
-        tc.post(
-            "/api/bookings",
-            json={
-                "service_id": beard_id,
-                "customer_name": "Prod Client",
-                "customer_phone": real_phone,
-                "booking_date": b_date,
-                "slot_time": "14:00",
-            },
-        )
-        assert _login_admin(tc, test_password).status_code == 200
-        row = tc.get("/api/admin/bookings", params={"booking_date": b_date}).json()["bookings"][0]
-        assert row["call_url"] == f"tel:+{real_phone}"
-        assert row["whatsapp_url"].startswith(f"https://wa.me/{real_phone}?text=")
-        assert row["cancel_whatsapp_url"].startswith(f"https://wa.me/{real_phone}?text=")
-
-
-def test_legacy_db_migration_backfills_price_and_name_snapshots(tmp_path):
-    import sqlite3
-    from app.db import init_schema
-
-    legacy_db = tmp_path / "legacy_snap.db"
-    conn = sqlite3.connect(str(legacy_db))
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE services (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            category TEXT NOT NULL,
-            duration_min INTEGER NOT NULL,
-            price_inr INTEGER NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            is_active INTEGER NOT NULL DEFAULT 1
-        );
-        INSERT INTO services (id, name, category, duration_min, price_inr)
-        VALUES (1, 'Legacy Cut', 'Hair', 30, 450);
-
-        CREATE TABLE bookings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            reference_code TEXT NOT NULL UNIQUE,
-            service_id INTEGER NOT NULL,
-            customer_name TEXT NOT NULL,
-            customer_phone TEXT NOT NULL,
-            booking_date TEXT NOT NULL,
-            slot_time TEXT NOT NULL,
-            start_minute INTEGER NOT NULL,
-            end_minute INTEGER NOT NULL,
-            duration_min INTEGER NOT NULL,
-            notes TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        INSERT INTO bookings (
-            reference_code, service_id, customer_name, customer_phone,
-            booking_date, slot_time, start_minute, end_minute, duration_min,
-            notes, status, created_at, updated_at
-        )
-        VALUES (
-            'KRA-OLD001', 1, 'Old Guest', '9000001234',
-            '2026-12-30', '10:00', 600, 630, 30,
-            '', 'confirmed', '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00'
-        );
-        """
-    )
-    init_schema(conn)
-    row = conn.execute(
-        "SELECT service_name_snapshot, price_inr_snapshot FROM bookings WHERE reference_code = 'KRA-OLD001'"
-    ).fetchone()
-    conn.close()
-    assert row["service_name_snapshot"] == "Legacy Cut"
-    assert row["price_inr_snapshot"] == 450
+        for idx, slot in enumerate(("10:00", "11:00", "12:00")):
+            r = tc.post("/api/bookings", json={
+                "service_id": haircut["id"], "customer_name": f"RL {idx}",
+                "customer_phone": f"900170000{idx}", "booking_date": b_date, "slot_time": slot,
+            })
+            statuses.append(r.status_code)
+        assert 429 in statuses

@@ -1,4 +1,4 @@
-"""Public API routes: health, services, slot availability, and booking creation."""
+"""Public API routes: health, services, seats, staff, 3D floor availability, slots, and bookings."""
 
 from __future__ import annotations
 
@@ -14,16 +14,22 @@ from app.schemas import (
     BookingLookupRequest,
     BookingSelfCancelRequest,
     BookingTrackOut,
+    FloorAvailabilityResponse,
+    SeatPublicOut,
     ServiceOut,
     SlotsResponse,
+    StaffPublicOut,
 )
 from app.services.booking_service import (
     BookingDomainError,
     cancel_booking_by_customer,
     create_booking,
     get_booking_by_token,
+    get_floor_availability,
     get_slots_for_date,
+    list_active_seats,
     list_active_services,
+    list_public_staff,
     lookup_booking_by_phone,
 )
 
@@ -52,19 +58,70 @@ def get_services(request: Request) -> list[dict]:
         conn.close()
 
 
+@router.get("/seats", response_model=list[SeatPublicOut])
+def get_seats(request: Request) -> list[dict]:
+    settings = request.app.state.settings
+    conn = connect_db(settings)
+    try:
+        ensure_demo_reset_if_due(conn, settings)
+        return list_active_seats(conn)
+    finally:
+        conn.close()
+
+
+@router.get("/staff", response_model=list[StaffPublicOut])
+def get_staff(request: Request) -> list[dict]:
+    settings = request.app.state.settings
+    conn = connect_db(settings)
+    try:
+        ensure_demo_reset_if_due(conn, settings)
+        return list_public_staff(conn)
+    finally:
+        conn.close()
+
+
 @router.get("/slots", response_model=SlotsResponse)
 def get_slots(
     request: Request,
     booking_date: date = Query(..., description="Date in YYYY-MM-DD format"),
     service_id: int | None = Query(default=None, gt=0),
+    seat_id: int | None = Query(default=None, gt=0),
+    staff_id: int | None = Query(default=None, gt=0),
 ) -> dict:
     settings = request.app.state.settings
     conn = connect_db(settings)
     try:
         ensure_demo_reset_if_due(conn, settings)
-        return get_slots_for_date(conn, settings, booking_date, service_id=service_id)
+        return get_slots_for_date(
+            conn,
+            settings,
+            booking_date,
+            service_id=service_id,
+            seat_id=seat_id,
+            staff_id=staff_id,
+        )
     except BookingDomainError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@router.get("/floor-availability", response_model=FloorAvailabilityResponse)
+def get_floor_map_availability(
+    request: Request,
+    booking_date: date = Query(...),
+    slot_time: str = Query(..., min_length=5, max_length=5),
+    service_id: int = Query(..., gt=0),
+) -> dict:
+    settings = request.app.state.settings
+    conn = connect_db(settings)
+    try:
+        ensure_demo_reset_if_due(conn, settings)
+        return get_floor_availability(conn, settings, booking_date, slot_time, service_id)
+    except BookingDomainError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         conn.close()
 
